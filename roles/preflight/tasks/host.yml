@@ -1,0 +1,413 @@
+---
+# Entry point `host`: everything the host playbook must refuse before it changes
+# the node. Inputs are checked by meta/argument_specs.yml and the inventory role.
+- name: Verify the supported host
+  # The supported-host table (vars/main.yml) is the single distribution
+  # fork of the module; no role after this task branches on the distro.
+  ansible.builtin.assert:
+    that:
+      - >-
+        preflight_supported_hosts
+        | selectattr('distribution', 'equalto', ansible_distribution)
+        | selectattr('release', 'equalto', ansible_distribution_release)
+        | list | length > 0
+      - ansible_service_mgr == 'systemd'
+    fail_msg: >-
+      Bootstrap requires
+      {{ preflight_supported_hosts | map(attribute='name') | join(' or ') }}
+      with systemd.
+
+- name: Check whether the isolated firewall unit file exists
+  ansible.builtin.stat:
+    path: "{{ k3s_firewall_unit }}"
+    get_checksum: false
+  register: preflight_firewall_unit
+  when: firewall_mode == 'off'
+
+- name: Check whether the isolated firewall ruleset file exists
+  ansible.builtin.stat:
+    path: "{{ k3s_firewall_ruleset }}"
+    get_checksum: false
+  register: preflight_firewall_ruleset
+  when: firewall_mode == 'off'
+
+- name: Check whether nft is available for off-mode firewall detection
+  ansible.builtin.stat:
+    path: /usr/sbin/nft
+  register: preflight_nft_binary
+  when: firewall_mode == 'off'
+
+- name: Require nft to inspect an existing module firewall
+  # Without nft the table check below would silently see no tables.
+  ansible.builtin.assert:
+    that: >-
+      preflight_nft_binary.stat.exists
+      or not (preflight_firewall_unit.stat.exists or preflight_firewall_ruleset.stat.exists)
+    fail_msg: >-
+      firewall_mode=off found a module firewall unit or ruleset file but nft is
+      not available to inspect it; install nftables or remove
+      {{ k3s_firewall_unit }} and {{ k3s_firewall_ruleset }} before retrying.
+  when: firewall_mode == 'off'
+
+- name: List nftables tables for off-mode firewall detection
+  ansible.builtin.command: nft --json list tables
+  changed_when: false
+  register: preflight_nft_tables
+  when:
+    - firewall_mode == 'off'
+    - preflight_nft_binary.stat.exists
+
+- name: Detect the isolated nftables table
+  ansible.builtin.set_fact:
+    preflight_firewall_table_exists: >-
+      {{ (preflight_nft_tables.stdout | default('{"nftables": []}') | from_json).nftables
+         | selectattr('table', 'defined') | map(attribute='table')
+         | selectattr('family', 'equalto', 'inet')
+         | selectattr('name', 'equalto', 'k3s_bootstrap') | list | length > 0 }}
+  when: firewall_mode == 'off'
+
+- name: Refuse off mode with a module firewall
+  ansible.builtin.assert:
+    that:
+      - not preflight_firewall_unit.stat.exists
+      - not preflight_firewall_table_exists
+    fail_msg: >-
+      firewall_mode=off refuses an existing module firewall; run systemctl disable --now
+      k3s-bootstrap-firewall; nft destroy table inet k3s_bootstrap; rm
+      {{ k3s_firewall_unit }} {{ k3s_firewall_ruleset }};
+      systemctl daemon-reload before retrying.
+  when: firewall_mode == 'off'
+
+- name: Reject caller sysctls that conflict with k3s
+  ansible.builtin.assert:
+    # Runner vars are JSON, so a number may arrive; v0.4.0 typed sysctls as
+    # map(string), and the owned values are strings.
+    that: item.value | string == k3s_owned_sysctls.default[item.key | replace('/', '.')]
+    fail_msg: >-
+      sysctls.{{ item.key }}={{ item.value | string }} conflicts with k3s, which owns
+      this key with value {{ k3s_owned_sysctls.default[item.key | replace('/', '.')] }}.
+  loop: "{{ sysctls | dict2items }}"
+  # sysctl keys use '.' or '/' interchangeably; normalise before comparing
+  # so a slash-form key cannot bypass the ownership check.
+  when: (item.key | replace('/', '.')) in k3s_owned_sysctls.default
+
+- name: Find candidate sysctl conf files
+  ansible.builtin.find:
+    paths:
+      - /etc/sysctl.d
+      - /run/sysctl.d
+      - /usr/local/lib/sysctl.d
+      - /usr/lib/sysctl.d
+      - /lib/sysctl.d
+    file_type: any
+    follow: true
+    patterns: '*.conf'
+    # Ours shadows every same-named file of a lower-priority directory, so a
+    # name match is never applied by systemd-sysctl.
+    excludes: "{{ k3s_sysctl_file | basename }}"
+  register: preflight_sysctl_candidates
+
+- name: Check for a legacy /etc/sysctl.conf
+  ansible.builtin.stat:
+    path: /etc/sysctl.conf
+  register: preflight_sysctl_conf_present
+
+- name: Build the candidate sysctl path list
+  ansible.builtin.set_fact:
+    preflight_sysctl_candidate_paths: >-
+      {{ (preflight_sysctl_candidates.files | map(attribute='path') | list)
+         + (['/etc/sysctl.conf'] if preflight_sysctl_conf_present.stat.exists else []) }}
+
+- name: Resolve each candidate, following symlinks
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: true
+  loop: "{{ preflight_sysctl_candidate_paths }}"
+  register: preflight_sysctl_resolved
+
+- name: Build the foreign sysctl file list
+  ansible.builtin.set_fact:
+    # systemd-sysctl only reads *.conf regular files. A symlink that
+    # resolves to anything else (most commonly /dev/null) is a deliberate
+    # mask, not a conflict. Filtering to isreg here also keeps slurp below
+    # from ever touching a FIFO (it would block) or a symlink to a
+    # directory (it would fail).
+    preflight_foreign_sysctl_paths: >-
+      {{ preflight_sysctl_resolved.results
+         | selectattr('stat.exists')
+         | selectattr('stat.isreg')
+         | map(attribute='item')
+         | list }}
+
+- name: Read foreign sysctl override files
+  ansible.builtin.slurp:
+    src: "{{ item }}"
+  loop: "{{ preflight_foreign_sysctl_paths }}"
+  register: preflight_foreign_sysctl_contents
+
+- name: Reject foreign k3s sysctl overrides
+  ansible.builtin.assert:
+    that: >-
+      (item.0.content | b64decode) is not regex(
+        '(?m)^\\s*'
+        ~ (item.1.key.split('.') | map('regex_escape') | list | join('[./]'))
+        ~ '\\s*=\\s*'
+        ~ '(?!' ~ (item.1.value | regex_escape) ~ '\\s*(?:#.*)?$).+$'
+      )
+    fail_msg: >-
+      {{ item.0.item }} conflicts with k3s-owned sysctl
+      {{ item.1.key }}={{ item.1.value }}.
+  loop: >-
+    {{ preflight_foreign_sysctl_contents.results
+       | product(k3s_owned_sysctls.default | dict2items) | list }}
+
+- name: Reject foreign files that override caller sysctls at boot
+  # systemd-sysctl applies the files in file-name order and the last value
+  # wins: a file named after ours (99-*.conf, sysctl.conf) would silently
+  # replace a caller value on the next boot, while one named before ours is
+  # overridden by it (the distribution's own 10-*.conf defaults).
+  ansible.builtin.assert:
+    that: >-
+      (item.0.content | b64decode) is not regex(
+        '(?m)^\\s*'
+        ~ (item.1.key | replace('/', '.') | split('.') | map('regex_escape') | list | join('[./]'))
+        ~ '\\s*=\\s*'
+        ~ '(?!' ~ (item.1.value | string | regex_escape) ~ '\\s*(?:#.*)?$).+$'
+      )
+    fail_msg: >-
+      {{ item.0.item }} is applied after {{ k3s_sysctl_file }} and overrides
+      sysctls.{{ item.1.key }}={{ item.1.value }}.
+  loop: >-
+    {{ preflight_foreign_sysctl_contents.results
+       | product(sysctls | dict2items) | list }}
+  when: (item.0.item | basename) > (k3s_sysctl_file | basename)
+
+- name: Gather host service facts
+  # Read by the firewall manager check below and the running k3s probe.
+  ansible.builtin.service_facts:
+
+- name: Check whether a ufw configuration exists
+  ansible.builtin.stat:
+    path: /etc/ufw/ufw.conf
+  register: preflight_ufw_conf_file
+  when: firewall_mode == 'managed'
+
+- name: Read the ufw configuration
+  ansible.builtin.slurp:
+    src: /etc/ufw/ufw.conf
+  register: preflight_ufw_conf
+  when:
+    - firewall_mode == 'managed'
+    - preflight_ufw_conf_file.stat.exists
+
+# ufw can be enabled in its config, or already have its chains loaded
+# (disabled in the config and its unit stopped, rules still live). Neither
+# check parses the localized `ufw status` output: the config key is read
+# directly and the runtime probe only uses an exit code (0 = the ufw chain
+# exists, 1 = no such chain). No config file means ufw is not installed,
+# so there is nothing to probe.
+- name: Probe for loaded ufw rules
+  ansible.builtin.command: iptables -n -L ufw-user-input
+  register: preflight_ufw_rules
+  changed_when: false
+  failed_when: preflight_ufw_rules.rc not in [0, 1]
+  when:
+    - firewall_mode == 'managed'
+    - preflight_ufw_conf_file.stat.exists
+
+- name: Reject enabled ufw or loaded ufw rules
+  ansible.builtin.assert:
+    that: >-
+      not preflight_ufw_conf_file.stat.exists
+      or (
+        (preflight_ufw_conf.content | b64decode) is not regex(
+          '(?mi)^\\s*ENABLED\\s*=\\s*["\']?yes["\']?\\s*(?:#.*)?$'
+        )
+        and preflight_ufw_rules.rc != 0
+      )
+    fail_msg: >-
+      ufw is enabled or its rules are loaded; disable it before using
+      firewall_mode=managed.
+  when: firewall_mode == 'managed'
+
+- name: Reject active host firewall managers
+  ansible.builtin.assert:
+    that: >-
+      (item ~ '.service') not in ansible_facts.services
+      or ansible_facts.services[item ~ '.service'].state != 'running'
+    fail_msg: >-
+      {{ item }} is active; disable it before using firewall_mode=managed.
+  loop:
+    - firewalld
+  when: firewall_mode == 'managed'
+
+
+# --- k3s presence, shared with the k3s entry point -----------------------
+- name: Classify an existing k3s installation and refuse a conflicting one
+  ansible.builtin.import_tasks: k3s_state.yml
+
+- name: Check the cluster peers of an installed server against node_trusted_cidrs
+  # The managed table gates kubelet 10250 (cluster_cidrs + node_trusted_cidrs)
+  # and VXLAN 8472 (node_trusted_cidrs only). Input validation cannot
+  # catch a list that misses the peers of an `initial` node (it is exempt
+  # because a standalone node has no peers), and a list derived from the SSH
+  # host instead of the address peers send from (their node-ip) breaks the
+  # same way on any server: converging would silently drop those peers and,
+  # with CoreDNS on this node, break DNS cluster-wide. So an installed server
+  # is checked at converge time, against the peers its own API reports. Not
+  # agents (no admin kubeconfig), not a fresh install (class `none`, no
+  # peers yet) and not off mode (no table).
+  when:
+    - firewall_mode == 'managed'
+    - node_type != 'agent'
+    - preflight_k3s_installed_class == 'etcd'
+  block:
+    - name: Read the peer node addresses from the node's own API
+      # jsonpath keeps the answer to node names and InternalIPs (v4 and v6,
+      # the addresses peers send from): the least this guard needs in the
+      # run. The kubeconfig is only read by k3s itself, as root, in-process;
+      # its contents never enter the run.
+      ansible.builtin.command:
+        argv:
+          - k3s
+          - kubectl
+          - --kubeconfig
+          - /etc/rancher/k3s/k3s.yaml
+          - --request-timeout=10s
+          - get
+          - nodes
+          - -o
+          - 'jsonpath={range .items[*]}{.metadata.name}{" "}{range .status.addresses[?(@.type=="InternalIP")]}{.address}{" "}{end}{"\n"}{end}'
+      changed_when: false
+      timeout: 30
+      register: preflight_peer_nodes
+      failed_when: false
+
+    - name: Note when the node API did not answer
+      # A warning, not a refusal: converge is the way a stopped k3s is
+      # brought back (the k3s role starts the unit; preflight itself passes
+      # a stopped installation with its data intact), so failing here would
+      # brick that recovery path. The operator is told to verify the peer
+      # coverage by hand, and the guard runs on the next converge whose
+      # API answers.
+      ansible.builtin.debug:
+        msg: >-
+          The k3s API on this installed server did not answer, so this run
+          cannot verify that node_trusted_cidrs covers the cluster peers
+          before the firewall is applied; check by hand that every peer's
+          node-ip is in node_trusted_cidrs. kubectl exited
+          {{ preflight_peer_nodes.rc }}: {{ preflight_peer_nodes.stderr | default('') | trim }}
+      when: preflight_peer_nodes.rc != 0
+
+    - name: Find the cluster peers node_trusted_cidrs does not cover
+      # CIDR containment needs ipaddress math: no filter of the pinned
+      # controller toolchain offers it (ansible.utils.ipaddr would add the
+      # unpinned netaddr dependency), and string prefix matching is wrong
+      # across prefix lengths and families. python3 runs on the node with
+      # Ansible's own interpreter; peer data reaches it as arguments, never
+      # as code.
+      vars:
+        preflight_coverage_check: |
+          import ipaddress
+          import sys
+
+          networks = []
+          for cidr in sys.argv[1].split(','):
+              try:
+                  networks.append(ipaddress.ip_network(cidr, strict=False))
+              except ValueError:
+                  # A malformed entry covers nothing; the inputs are
+                  # validated as CIDRs before this play.
+                  continue
+          own = {ipaddress.ip_address(a) for a in sys.argv[2].split(',') if a}
+          uncovered = []
+          for line in sys.argv[3].splitlines():
+              fields = line.split()
+              # The node itself is the one whose InternalIP is a local
+              # address: its k3s node-name is a k3s input, not one of this
+              # playbook's.
+              if not fields or own & {ipaddress.ip_address(a) for a in fields[1:]}:
+                  continue
+              for address in fields[1:]:
+                  parsed = ipaddress.ip_address(address)
+                  # ip_network membership refuses the other family outright.
+                  if not any(parsed.version == net.version and parsed in net
+                             for net in networks):
+                      uncovered.append(fields[0] + ' ' + address)
+          print('\n'.join(uncovered))
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_python.executable }}"
+          - -c
+          - "{{ preflight_coverage_check }}"
+          - "{{ node_trusted_cidrs | join(',') }}"
+          - "{{ (ansible_facts.all_ipv4_addresses + ansible_facts.all_ipv6_addresses) | join(',') }}"
+          - "{{ preflight_peer_nodes.stdout }}"
+      changed_when: false
+      register: preflight_uncovered_peers
+      when: preflight_peer_nodes.rc == 0
+
+    - name: Refuse a managed firewall that would drop cluster peers
+      ansible.builtin.assert:
+        that: preflight_uncovered_peers.stdout | trim | length == 0
+        fail_msg: >-
+          node_trusted_cidrs {{ node_trusted_cidrs | to_json }} does not cover
+          the cluster peers {{ preflight_uncovered_peers.stdout_lines | default([]) | join(', ') }};
+          the managed firewall would drop their kubelet and VXLAN traffic. Add
+          the addresses the peers send from (their node-ip InternalIP, as
+          reported by the node API) to node_trusted_cidrs and apply again.
+      when: preflight_peer_nodes.rc == 0
+
+- name: Build the required kernel module list
+  # wireguard: the module's default flannel backend (wireguard-native) needs
+  # the kernel module on every node, servers and agents; flannel only creates
+  # the link via netlink and never loads the module itself.
+  ansible.builtin.set_fact:
+    preflight_kernel_modules: "{{ (['br_netfilter', 'overlay', 'wireguard'] + kernel_modules) | unique | list }}"
+
+- name: Check that every required kernel module can be loaded
+  # modinfo resolves modules.dep, modules.builtin and aliases without loading
+  # anything, so a missing module fails before the host role loads any.
+  ansible.builtin.command:
+    argv: [modinfo, -n, "{{ item }}"]
+  loop: "{{ preflight_kernel_modules }}"
+  changed_when: false
+
+- name: Check the root filesystem growth layout
+  when: grow_root_filesystem
+  block:
+    - name: Pick the root mount
+      ansible.builtin.set_fact:
+        # A root without a mount fact (a container overlay) is refused below.
+        preflight_root: "{{ ansible_facts.mounts | selectattr('mount', 'equalto', '/') | first | default({}) }}"
+
+    - name: Verify the root filesystem type and device
+      ansible.builtin.assert:
+        that:
+          - preflight_root.device | default('') is match('^/dev/')
+          - preflight_root.fstype | default('') in ['ext4', 'xfs']
+        fail_msg: >-
+          grow_root_filesystem supports only ext4 or xfs on a direct disk
+          partition; set grow_root_filesystem = false for this node.
+
+    - name: Read the root partition's disk and number
+      ansible.builtin.command:
+        argv: [lsblk, --json, --nodeps, -o, "PKNAME,PARTN", "{{ preflight_root.device }}"]
+      register: preflight_root_lsblk
+      changed_when: false
+
+    - name: Verify the root filesystem growth layout
+      vars:
+        preflight_root_part: "{{ (preflight_root_lsblk.stdout | from_json).blockdevices[0] }}"
+      ansible.builtin.assert:
+        that:
+          - preflight_root_part.pkname | default(none) is string
+          - preflight_root_part.partn | default(none) is not none
+        fail_msg: >-
+          grow_root_filesystem supports only ext4 or xfs on a direct disk
+          partition; set grow_root_filesystem = false for this node.
+
+    - name: Name the root disk and partition
+      ansible.builtin.set_fact:
+        preflight_root_disk: "/dev/{{ (preflight_root_lsblk.stdout | from_json).blockdevices[0].pkname }}"
+        preflight_root_partn: "{{ (preflight_root_lsblk.stdout | from_json).blockdevices[0].partn | string }}"

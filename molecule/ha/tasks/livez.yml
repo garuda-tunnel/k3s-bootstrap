@@ -1,0 +1,19 @@
+---
+# Any HTTP answer of the API at the VIP proves a server behind it (anonymous
+# /livez may answer 401). A connection failure reports status -1. Polls for up
+# to about 60 s.
+- name: Request /livez at the VIP
+  ansible.builtin.uri:
+    url: "https://{{ k3sb_ha_vip }}:6443/livez"
+    validate_certs: false
+    status_code: "{{ range(100, 600) | list }}"
+    timeout: 2
+  register: k3sb_livez
+  until: k3sb_livez.status | int >= 100
+  retries: 30
+  delay: 2
+  failed_when: false
+
+- name: Assert the API answered with an HTTP status
+  ansible.builtin.assert:
+    that: (k3sb_livez.status | string) is match('^[1-5][0-9]{2}$')

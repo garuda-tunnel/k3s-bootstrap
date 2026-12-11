@@ -1,0 +1,27 @@
+---
+# Launch one addon playbook of apply.yml's chain on the instance, only while
+# every earlier addon run succeeded. Input: k3sb_addon ({playbook, vars}).
+# Appends its run to k3sb_addon_runs.
+- name: Launch the addon playbook
+  when: k3sb_addon_runs | rejectattr('rc', 'equalto', 0) | list | length == 0
+  block:
+    - name: Write the inputs of the addon run
+      ansible.builtin.copy:
+        content: "{{ k3sb_addon.vars | to_json }}"
+        dest: "{{ k3sb_run_dir }}/addon.json"
+        mode: '0600'
+      # Controller scratch file, not the system under test: never a change.
+      changed_when: false
+
+    - name: Launch {{ k3sb_addon.playbook }}
+      ansible.builtin.include_tasks: launch.yml
+      vars:
+        k3sb_launch_command: >-
+          {{ ([ansible_playbook_python | dirname ~ '/ansible-playbook', k3sb_addon.playbook,
+                '-i', k3sb_run_dir ~ '/inventory.json', '--limit', '@' ~ k3sb_run_dir ~ '/limit',
+                '-e', '@' ~ k3sb_run_dir ~ '/addon.json'] + k3sb_apply_args | default([]))
+              | map('quote') | join(' ') }}
+
+    - name: Keep the addon run
+      ansible.builtin.set_fact:
+        k3sb_addon_runs: "{{ k3sb_addon_runs + [k3sb_run] }}"

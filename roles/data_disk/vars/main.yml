@@ -1,0 +1,5 @@
+---
+# Both k3s unit names (server and agent): see tasks/main.yml.
+data_disk_k3s_units: [k3s, k3s-agent]
+# Legacy on-host name family of this collection (k3s-bootstrap).
+data_disk_dropin: 20-k3s-bootstrap-data-disk.conf

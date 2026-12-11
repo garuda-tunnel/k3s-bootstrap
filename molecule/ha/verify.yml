@@ -1,0 +1,250 @@
+---
+- name: Verify every node runs k3s from its data disk
+  hosts: all
+  gather_facts: false
+  become: true
+  vars:
+    k3sb_unit: "{{ 'k3s-agent' if k3s_node.node_type == 'agent' else 'k3s' }}"
+  tasks:
+    - name: Read the source of the k3s data directory
+      ansible.builtin.command:
+        argv: [findmnt, -no, 'SOURCE,FSTYPE', /var/lib/rancher/k3s]
+      changed_when: false
+      register: k3sb_findmnt
+
+    - name: Read the mounts the k3s unit requires
+      ansible.builtin.command:
+        argv: [systemctl, show, -p, RequiresMountsFor, --value, "{{ k3sb_unit }}"]
+      changed_when: false
+      register: k3sb_requires_mounts
+
+    - name: Read the canary and the stamp of the first converge
+      ansible.builtin.slurp:
+        src: /var/lib/rancher/k3s/molecule-canary
+      register: k3sb_canary
+
+    - name: Assert the data disk is mounted, required by k3s and was never reformatted
+      ansible.builtin.assert:
+        that:
+          - k3sb_findmnt.stdout.split() == ['/dev/vdb', 'ext4']
+          - "'/var/lib/rancher/k3s' in k3sb_requires_mounts.stdout.split()"
+          - >-
+            (k3sb_canary.content | b64decode)
+            == lookup('ansible.builtin.file', lookup('ansible.builtin.env', 'MOLECULE_EPHEMERAL_DIRECTORY') ~ '/canary')
+
+- name: Verify the cluster from the initial server
+  hosts: k3sb-molecule-ha-s1
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Read the nodes
+      ansible.builtin.command: k3s kubectl --request-timeout=20s get nodes -o json
+      changed_when: false
+      register: k3sb_nodes
+      # The API may answer 503 for a while under load.
+      until: k3sb_nodes.rc == 0
+      retries: 6
+      delay: 5
+
+    - name: Assert four registered nodes, three control-plane, none Ready without a CNI
+      vars:
+        k3sb_items: "{{ (k3sb_nodes.stdout | from_json)['items'] }}"
+      ansible.builtin.assert:
+        that:
+          - k3sb_items | length == 4
+          - >-
+            k3sb_items | map(attribute='metadata.labels')
+            | select('contains', 'node-role.kubernetes.io/control-plane') | list | length == 3
+          - >-
+            k3sb_items | map(attribute='status.conditions') | map('selectattr', 'type', 'equalto', 'Ready')
+            | map('map', attribute='status') | map('list') | select('equalto', ['True']) | list | length == 0
+
+- name: Verify the joined nodes point at the VIP
+  hosts: k3sb-molecule-ha-s2:k3sb-molecule-ha-s3:k3sb-molecule-ha-a1
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Read the k3s config
+      ansible.builtin.slurp:
+        src: /etc/rancher/k3s/config.yaml
+      register: k3sb_config
+
+    - name: Assert the node joined at the VIP
+      ansible.builtin.assert:
+        that: (k3sb_config.content | b64decode | from_yaml).server == 'https://' ~ k3sb_ha_vip ~ ':6443'
+
+- name: Read the addresses of the servers
+  hosts: &k3sb_servers k3sb-molecule-ha-s1:k3sb-molecule-ha-s2:k3sb-molecule-ha-s3
+  gather_facts: false
+  tasks:
+    - name: Read the IPv4 addresses
+      ansible.builtin.command:
+        argv: [ip, -4, -o, addr, show]
+      changed_when: false
+      register: k3sb_addrs
+
+- name: Verify the controller reaches the API at the VIP and find its holder
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    k3sb_servers: [k3sb-molecule-ha-s1, k3sb-molecule-ha-s2, k3sb-molecule-ha-s3]
+  tasks:
+    - name: Probe the API at the VIP
+      ansible.builtin.include_tasks: tasks/livez.yml
+
+    - name: Record the holder
+      ansible.builtin.set_fact:
+        k3sb_vip_holders: >-
+          {{ k3sb_servers | zip(k3sb_servers | map('extract', hostvars, ['k3sb_addrs', 'stdout']))
+             | selectattr('1', 'search', 'inet ' ~ (k3sb_ha_vip | regex_escape) ~ '/')
+             | map(attribute='0') | list }}
+
+    - name: Assert exactly one server holds the VIP
+      ansible.builtin.assert:
+        that: k3sb_vip_holders | length == 1
+
+- name: Stop k3s on the VIP holder
+  hosts: *k3sb_servers
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Start the monotonic failover clock and request the stop
+      # Both timestamps use the holder's uptime, never wall clocks on different hosts.
+      ansible.builtin.shell: |
+        cut -d ' ' -f1 /proc/uptime
+        systemctl stop --no-block k3s
+      changed_when: true
+      register: k3sb_stop
+      when: inventory_hostname in hostvars.localhost.k3sb_vip_holders
+
+    - name: Wait until the old holder cannot answer the API
+      ansible.builtin.systemd_service:
+        name: k3s
+      changed_when: false
+      register: k3sb_stopped
+      until: k3sb_stopped.status.ActiveState == 'inactive'
+      retries: 30
+      delay: 1
+      when: inventory_hostname in hostvars.localhost.k3sb_vip_holders
+
+- name: Verify the controller reaches the API at the VIP again within 60 s
+  # Include stop completion and all intervening controller work in the elapsed time.
+  # The stopped holder has nothing listening on 6443, so an answer comes from
+  # another server.
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Probe the API at the VIP
+      ansible.builtin.include_tasks: tasks/livez.yml
+
+    - name: Read the monotonic clock on the former holder
+      ansible.builtin.command: cut -d ' ' -f1 /proc/uptime
+      delegate_to: "{{ k3sb_vip_holders | first }}"
+      changed_when: false
+      register: k3sb_failover_end
+
+    - name: Record the elapsed failover time
+      ansible.builtin.set_fact:
+        k3sb_failover_seconds: >-
+          {{ k3sb_failover_end.stdout | float
+             - hostvars[k3sb_vip_holders | first].k3sb_stop.stdout | float }}
+
+    - name: Assert the API answered at the VIP within 60 s
+      ansible.builtin.assert:
+        that: k3sb_failover_seconds | float <= 60
+
+- name: Read the addresses of the servers after the failover
+  hosts: *k3sb_servers
+  gather_facts: false
+  tasks:
+    - name: Read the IPv4 addresses
+      ansible.builtin.command:
+        argv: [ip, -4, -o, addr, show]
+      changed_when: false
+      register: k3sb_new_addrs
+
+- name: Verify another server holds the VIP
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    k3sb_servers: [k3sb-molecule-ha-s1, k3sb-molecule-ha-s2, k3sb-molecule-ha-s3]
+  tasks:
+    - name: Record the holders
+      ansible.builtin.set_fact:
+        k3sb_new_holders: >-
+          {{ k3sb_servers | zip(k3sb_servers | map('extract', hostvars, ['k3sb_new_addrs', 'stdout']))
+             | selectattr('1', 'search', 'inet ' ~ (k3sb_ha_vip | regex_escape) ~ '/')
+             | map(attribute='0') | list }}
+
+    - name: Show the failover
+      ansible.builtin.debug:
+        msg: >-
+          VIP moved from {{ k3sb_vip_holders }} to {{ k3sb_new_holders }}; the API answered
+          at the VIP {{ k3sb_failover_seconds | float | round(2) }} s after the k3s stop request.
+
+    - name: Assert exactly one other server holds the VIP
+      ansible.builtin.assert:
+        that:
+          - k3sb_new_holders | length == 1
+          - k3sb_new_holders != k3sb_vip_holders
+
+- name: Verify the remaining servers reach the API at the VIP
+  hosts: *k3sb_servers
+  gather_facts: false
+  become: true
+  tasks:
+    - name: List the nodes through the VIP
+      ansible.builtin.command:
+        argv: [k3s, kubectl, --request-timeout=20s, --server, "https://{{ k3sb_ha_vip }}:6443", get, nodes, -o, name]
+      changed_when: false
+      register: k3sb_vip_nodes
+      until: k3sb_vip_nodes.rc == 0
+      retries: 6
+      delay: 5
+      when: inventory_hostname not in hostvars.localhost.k3sb_vip_holders
+
+    - name: Assert the server sees all four nodes through the VIP
+      ansible.builtin.assert:
+        that: k3sb_vip_nodes.stdout_lines | length == 4
+      when: inventory_hostname not in hostvars.localhost.k3sb_vip_holders
+
+- name: Verify the agent reaches the API at the VIP
+  hosts: k3sb-molecule-ha-a1
+  gather_facts: false
+  tasks:
+    - name: Probe the API at the VIP
+      ansible.builtin.include_tasks: tasks/livez.yml
+
+- name: Start k3s again on the former holder
+  hosts: *k3sb_servers
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Start k3s
+      ansible.builtin.systemd_service:
+        name: k3s
+        state: started
+        no_block: true
+      when: inventory_hostname in hostvars.localhost.k3sb_vip_holders
+
+    - name: Wait until k3s is active again
+      ansible.builtin.systemd_service:
+        name: k3s
+      changed_when: false
+      register: k3sb_active
+      until: k3sb_active.status.ActiveState == 'active'
+      retries: 36
+      delay: 5
+      when: inventory_hostname in hostvars.localhost.k3sb_vip_holders
+
+    - name: Wait until its API answers again
+      ansible.builtin.command: k3s kubectl --request-timeout=20s get nodes -o name
+      changed_when: false
+      register: k3sb_back
+      until: k3sb_back.rc == 0
+      retries: 36
+      delay: 5
+      when: inventory_hostname in hostvars.localhost.k3sb_vip_holders

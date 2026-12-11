@@ -1,0 +1,49 @@
+---
+# infra.k3s.k3s: installs the pinned k3s on hosts prepared by infra.k3s.host
+# and joins server and agent nodes through the inventory host named by `head`.
+# Launched by ansible-role; see README.md in this directory.
+- name: Inputs
+  hosts: all
+  gather_facts: false
+  # Validation runs on every tag selection: no later play reads an unchecked input.
+  tags: always
+  tasks:
+    - name: Validate the inputs and select the connection user
+      ansible.builtin.include_role:
+        name: inventory
+        tasks_from: k3s
+
+- name: Preflight
+  hosts: all
+  remote_user: "{{ bootstrap_user }}"
+  become: true
+  tags: preflight
+  tasks:
+    - name: Refuse an unsafe k3s change before anything changes
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: k3s
+
+- name: K3s
+  hosts: all
+  # Each play gathers the facts its role reads: fact gathering carries the
+  # play's tags, so a run tagged k3s or readiness skips Preflight's.
+  become: true
+  tags: k3s
+  pre_tasks:
+    - name: Connect to the node as the permanent SSH user from here on
+      # A node fact, not a play variable: play variables also apply to tasks
+      # delegated to the head, which keeps its own inventory user. Tagged
+      # always, so a run tagged readiness connects as this user too.
+      ansible.builtin.set_fact:
+        ansible_user: "{{ inventory_ssh_user }}"
+      tags: always
+  roles:
+    - k3s
+
+- name: Readiness
+  hosts: all
+  become: true
+  tags: readiness
+  roles:
+    - readiness

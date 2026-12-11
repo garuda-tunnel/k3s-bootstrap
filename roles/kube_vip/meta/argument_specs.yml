@@ -1,0 +1,23 @@
+---
+# Inputs of infra.k3s.kube_vip, checked by Ansible on role entry; see README.md
+# for what the role does. Defaults live in playbooks/group_vars/all.yml
+# (argument specs only document them). Render: ansible-doc -t role -r roles kube_vip
+argument_specs:
+  main:
+    short_description: Install the kube-vip control-plane VIP manifest before k3s starts
+    description: See README.md in this role.
+    options:
+      kube_vip_address:
+        description: IPv4 control-plane VIP kube-vip holds by ARP (also add it to the servers' tls-san).
+        type: str
+        required: true
+      kube_vip_interface:
+        description: Interface the VIP is announced on, matching ^[a-zA-Z0-9_.-]{1,15}$; the same name on every server.
+        type: str
+        required: true
+      kube_vip_image:
+        description: >-
+          kube-vip image, pinned by digest. Bump the tag and the digest together
+          (Renovate does not run on this repository).
+        type: str
+        default: ghcr.io/kube-vip/kube-vip:v1.3.2@sha256:50b25c001fe19628a932b42ec6f8ec31bb65a5e1811a723a57ceddbc5cd5aade

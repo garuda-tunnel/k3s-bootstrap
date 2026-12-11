@@ -1,0 +1,274 @@
+---
+# Order: input asserts on the controller, then read-only probes and every
+# refusal, then the changes (filesystem, k3s unit drop-ins, mount). See README.md.
+
+- name: Assert the device and mount path
+  # The argument spec checks types; these are the forms it cannot express. The
+  # mount path must be absolute and normalised (no `.`, `..`, `//`, trailing
+  # slash or whitespace): findmnt reports normalised targets and they are
+  # compared verbatim below.
+  ansible.builtin.assert:
+    that:
+      - data_disk_device is match('^/dev/\S+$')
+      - data_disk_mount is match('^(/(?!\.\.?(/|$))[^/\s]+)+$')
+    fail_msg: >-
+      data_disk_device ({{ data_disk_device }}) must be a path under /dev/, and
+      data_disk_mount ({{ data_disk_mount }}) an absolute, normalised path other than /.
+
+- name: Probe the filesystem tools
+  # As the filesystem module and the probes below run them (root's PATH).
+  # A missing executable reports rc 2 here instead of failing the task.
+  ansible.builtin.command:
+    argv: ["{{ item }}", -V]
+  loop: [blkid, "mkfs.{{ data_disk_fstype }}"]
+  register: data_disk_tools
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Refuse a missing mkfs or blkid
+  vars:
+    data_disk_missing: "{{ data_disk_tools.results | rejectattr('rc', 'equalto', 0) | map(attribute='item') | list }}"
+    data_disk_packages: {blkid: util-linux, mkfs.ext4: e2fsprogs, mkfs.xfs: xfsprogs}
+  ansible.builtin.assert:
+    that: data_disk_missing | length == 0
+    fail_msg: >-
+      {{ data_disk_missing | join(' and ') }} not found on the node: install
+      {{ data_disk_missing | map('extract', data_disk_packages) | join(' and ') }} via the
+      host playbook's extra_packages.
+
+- name: Read the mounted filesystems
+  ansible.builtin.command:
+    argv: [findmnt, --noheadings, --raw, --output, "MAJ:MIN,TARGET"]
+  register: data_disk_mounts
+  changed_when: false
+  check_mode: false
+
+- name: Read the mount path
+  ansible.builtin.stat:
+    path: "{{ data_disk_mount }}"
+  register: data_disk_mount_stat
+
+- name: List the entries of the mount path
+  ansible.builtin.find:
+    paths: "{{ data_disk_mount }}"
+    file_type: any
+    hidden: true
+  register: data_disk_mount_entries
+  when: data_disk_mount_stat.stat.isdir | default(false)
+
+- name: Refuse a mount path that could not be listed completely
+  # find succeeds with no matches while naming unreadable paths in skipped_paths:
+  # contents that cannot be read are unknown, not absent, and a mount would hide them.
+  vars:
+    data_disk_unlisted: "{{ data_disk_mount_entries.skipped_paths | default({}) | list }}"
+  ansible.builtin.assert:
+    that: data_disk_unlisted | length == 0
+    fail_msg: >-
+      {{ data_disk_mount }} could not be listed completely (unreadable: {{ data_disk_unlisted
+      | join(', ') }}): its contents are unknown and a mount would hide them; fix its
+      permissions, then re-run. Nothing was formatted or mounted.
+
+- name: Derive what is mounted at the mount path
+  vars:
+    # Raw findmnt lines are "<major:minor> <target>", the target escaped (\x20).
+    data_disk_rows: "{{ data_disk_mounts.stdout_lines | map('split', ' ') | list }}"
+  ansible.builtin.set_fact:
+    data_disk_mount_table: "{{ data_disk_rows }}"
+    data_disk_mounted_at_path: "{{ data_disk_rows | selectattr(1, 'equalto', data_disk_mount) | map(attribute=0) | list }}"
+
+- name: Refuse a mount path that is not a directory
+  ansible.builtin.assert:
+    that: not data_disk_mount_stat.stat.exists or data_disk_mount_stat.stat.isdir
+    fail_msg: >-
+      data_disk_mount ({{ data_disk_mount }}) exists and is not a directory (a file or a
+      symlink); remove or fix it first.
+
+- name: Refuse data already on the root disk
+  # Review Focus 3: mounting the disk over this directory would hide its data
+  # from k3s. A directory the disk is already mounted at is a re-run.
+  ansible.builtin.assert:
+    that: >-
+      data_disk_mounted_at_path | length > 0
+      or data_disk_mount_entries.matched | default(0) == 0
+    fail_msg: >-
+      {{ data_disk_mount }} is not a mount point and holds {{ data_disk_mount_entries.matched
+      | default(0) }} entries: data already on the root disk; move it first (or remove it),
+      then re-run. Nothing was formatted or mounted.
+
+- name: Read the device
+  ansible.builtin.stat:
+    path: "{{ data_disk_device }}"
+    # A /dev/disk/by-id/ path is a symlink to the device node.
+    follow: true
+  register: data_disk_device_stat
+
+- name: Refuse a device that is not a block device
+  ansible.builtin.assert:
+    that: data_disk_device_stat.stat.isblk | default(false)
+    fail_msg: data_disk_device ({{ data_disk_device }}) does not exist or is not a block device.
+
+- name: Read the device number
+  ansible.builtin.command:
+    argv: [lsblk, --nodeps, --noheadings, --raw, --output, "MAJ:MIN", "{{ data_disk_device }}"]
+  register: data_disk_device_number
+  changed_when: false
+  check_mode: false
+
+- name: Refuse a mount path or device already mounted elsewhere
+  # Mounting over another filesystem would hide it; a device mounted elsewhere
+  # (for example the root partition) must not become the k3s data directory.
+  vars:
+    data_disk_number: "{{ data_disk_device_number.stdout | trim }}"
+    data_disk_other_targets: >-
+      {{ data_disk_mount_table | selectattr(0, 'equalto', data_disk_number) | map(attribute=1)
+      | reject('equalto', data_disk_mount) | list }}
+  ansible.builtin.assert:
+    that:
+      - data_disk_mounted_at_path | reject('equalto', data_disk_number) | list | length == 0
+      - data_disk_other_targets | length == 0
+    fail_msg: >-
+      {{ data_disk_mount }} must be unmounted or mounted from {{ data_disk_device }}
+      ({{ data_disk_number }}; mounted there: {{ data_disk_mounted_at_path }}), and the device
+      must not be mounted anywhere else (mounted at: {{ data_disk_other_targets }}).
+
+- name: Probe the device for existing signatures
+  # Low-level probe (-p), not the blkid cache. Exit 2: nothing found.
+  ansible.builtin.command:
+    argv: [blkid, --probe, --output, export, "{{ data_disk_device }}"]
+  register: data_disk_signature
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Refuse a device that holds anything but a filesystem of the requested type
+  # Never overwrite: a partition table, another filesystem, a RAID or LVM member
+  # or an ambivalent probe (exit 8) all mean the device is in use.
+  vars:
+    data_disk_keys: "{{ data_disk_signature.stdout_lines | map('regex_replace', '=.*$', '') | list }}"
+    data_disk_type: >-
+      {{ data_disk_signature.stdout_lines | select('match', '^TYPE=') | map('regex_replace', '^TYPE=', '')
+      | first | default('') }}
+  ansible.builtin.assert:
+    that:
+      - data_disk_signature.rc in [0, 2]
+      - "'PTTYPE' not in data_disk_keys"
+      - data_disk_type in ['', data_disk_fstype]
+    fail_msg: >-
+      {{ data_disk_device }} is not empty and not a {{ data_disk_fstype }} filesystem
+      (blkid exit {{ data_disk_signature.rc }}: {{ data_disk_signature.stdout_lines
+      + data_disk_signature.stderr_lines }}). It is never overwritten: wipe it yourself
+      if its content is disposable, or pass another device.
+
+- name: Read the UUID of an existing filesystem
+  ansible.builtin.command:
+    argv: [blkid, --probe, --output, value, --match-tag, UUID, "{{ data_disk_device }}"]
+  register: data_disk_uuid_existing
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Refuse an existing filesystem without a UUID
+  # The mount is by UUID and an existing filesystem is never altered (no tune2fs, no
+  # mkfs): one without a UUID cannot be adopted.
+  vars:
+    data_disk_has_filesystem: "{{ data_disk_signature.stdout_lines | select('match', '^TYPE=') | list | length > 0 }}"
+  ansible.builtin.assert:
+    that: not data_disk_has_filesystem or (data_disk_uuid_existing.rc == 0 and data_disk_uuid_existing.stdout | trim | length > 0)
+    fail_msg: >-
+      {{ data_disk_device }} holds a {{ data_disk_fstype }} filesystem without a UUID, which
+      cannot be mounted by UUID. It is never altered: recreate it yourself if its content
+      is disposable, or pass another device. Nothing was changed.
+
+- name: Create the filesystem on the empty device
+  # No force: the module leaves an existing filesystem as it is.
+  community.general.filesystem:
+    dev: "{{ data_disk_device }}"
+    fstype: "{{ data_disk_fstype }}"
+
+- name: Read the filesystem UUID
+  ansible.builtin.command:
+    argv: [blkid, --probe, --output, value, --match-tag, UUID, "{{ data_disk_device }}"]
+  register: data_disk_uuid
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Require a UUID that resolves to the data disk
+  # Before the drop-ins and the mount: a new filesystem without a readable UUID, or a
+  # UUID that another device carries too, must not reach fstab.
+  ansible.builtin.assert:
+    that:
+      - data_disk_uuid.rc == 0
+      - data_disk_uuid.stdout | trim | length > 0
+    fail_msg: >-
+      No UUID could be read from {{ data_disk_device }} after creating the filesystem
+      (blkid exit {{ data_disk_uuid.rc }}); nothing was mounted.
+
+- name: Resolve the UUID to a device
+  ansible.builtin.command:
+    argv: [blkid, --output, device, --match-token, "UUID={{ data_disk_uuid.stdout | trim }}"]
+  register: data_disk_uuid_devices
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Read the devices the UUID resolves to
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: true
+    get_checksum: false
+  loop: "{{ data_disk_uuid_devices.stdout_lines }}"
+  register: data_disk_uuid_stats
+
+- name: Refuse a UUID that does not resolve to the data disk alone
+  # Device numbers, not paths: by-id and by-uuid names are symlinks to the node.
+  vars:
+    data_disk_resolved: "{{ data_disk_uuid_stats.results | map(attribute='stat.device_type') | unique | list }}"
+  ansible.builtin.assert:
+    that: data_disk_resolved == [data_disk_device_stat.stat.device_type]
+    fail_msg: >-
+      UUID {{ data_disk_uuid.stdout | trim }} resolves to {{ data_disk_uuid_devices.stdout_lines }},
+      not to {{ data_disk_device }} alone; mounting it by UUID could mount another device.
+      Nothing was mounted.
+
+- name: Create the drop-in directories of the k3s units
+  ansible.builtin.file:
+    path: /etc/systemd/system/{{ item }}.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop: "{{ data_disk_k3s_units }}"
+
+- name: Make the k3s units require the data disk mount
+  # fstab says nofail, so a node whose disk is missing still boots and stays
+  # reachable; this keeps k3s from starting on the empty directory below the
+  # mount point (it would create a fresh datastore there). Both units: the
+  # node type is an input of the k3s playbook, and a drop-in of a unit that
+  # does not exist is inert.
+  ansible.builtin.copy:
+    content: |
+      # Managed by infra.k3s (role data_disk).
+      [Unit]
+      RequiresMountsFor={{ data_disk_mount }}
+    dest: /etc/systemd/system/{{ item }}.service.d/{{ data_disk_dropin }}
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ data_disk_k3s_units }}"
+  notify: Reload the systemd manager configuration
+
+- name: Mount the data disk by UUID
+  # nofail plus a bounded device wait: a missing disk delays the boot by 30 s
+  # instead of dropping it to emergency mode. ext4 is checked at boot; xfs
+  # has no boot-time fsck (fsck.xfs is a no-op), so its pass is 0.
+  ansible.posix.mount:
+    path: "{{ data_disk_mount }}"
+    src: UUID={{ data_disk_uuid.stdout | trim }}
+    fstype: "{{ data_disk_fstype }}"
+    opts: defaults,nofail,x-systemd.device-timeout=30s
+    dump: "0"
+    passno: "{{ '2' if data_disk_fstype == 'ext4' else '0' }}"
+    state: mounted
+  notify: Reload the systemd manager configuration

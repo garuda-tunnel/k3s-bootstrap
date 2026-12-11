@@ -398,7 +398,7 @@
       ansible.builtin.include_tasks: ../shared/tasks/reject.yml
       vars:
         k3sb_variant_vars: {}
-        k3sb_reject_task: 'k3s : Refuse restricted unconfined without a distro runc profile'
+        k3sb_reject_task: 'infra.k3s.k3s : Refuse restricted unconfined without a distro runc profile'
 
   always:
     - name: Restore the distro conffile byte for byte

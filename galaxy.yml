@@ -1,0 +1,25 @@
+---
+namespace: infra
+name: k3s
+# Placeholder: the git tag is the version. Consumers install by tag through
+# ansible-role; no release reads this field.
+version: 0.0.0
+readme: README.md
+authors:
+  - k3s-bootstrap maintainers
+description: Prepare hardened Ubuntu 26.04 and Debian 13 hosts and run k3s on them over SSH.
+license:
+  - Apache-2.0
+tags: [k3s, kubernetes, infrastructure]
+dependencies: {}
+build_ignore:
+  - tests
+  - molecule
+  - .gitlab-ci.yml
+  - .publish
+  # Local developer artefacts (gitignored): a collection installed from the
+  # working tree must not copy the test virtualenv or the pytest and
+  # ansible-lint caches.
+  - .venv
+  - .pytest_cache
+  - .ansible

@@ -34,11 +34,7 @@ def run_tasks(
                     "connection": "local",
                     "gather_facts": False,
                     "tasks": [
-                        {
-                            "ansible.builtin.include_vars": str(
-                                ROOT / "ansible/roles/k3s/vars/main.yml"
-                            )
-                        },
+                        {"ansible.builtin.include_vars": str(ROOT / "roles/k3s/vars/main.yml")},
                         *tasks,
                     ],
                 }
@@ -72,7 +68,7 @@ def test_extended_attachment_preserves_distro_policy(
 ) -> None:
     """Prevent ABI or permission drift when extending the distro's attachment.
 
-    Code: ansible/roles/k3s/templates/apparmor/runc.j2
+    Code: roles/k3s/templates/apparmor/runc.j2
     Assertion: only the attachment changes, including Ubuntu's exec mmap rule
     and an operator's additional rule; the conffile input is not rewritten.
     Method: run the real Ansible template action on both supported distro styles.
@@ -89,7 +85,7 @@ def test_extended_attachment_preserves_distro_policy(
         [
             {
                 "ansible.builtin.template": {
-                    "src": str(ROOT / "ansible/roles/k3s/templates/apparmor/runc.j2"),
+                    "src": str(ROOT / "roles/k3s/templates/apparmor/runc.j2"),
                     "dest": str(output),
                     "mode": "0600",
                 }
@@ -105,7 +101,7 @@ def test_extended_attachment_preserves_distro_policy(
 def test_unknown_distro_declaration_fails_before_installation(tmp_path: Path) -> None:
     """Fail closed rather than install a policy that leaves embedded runc unattached.
 
-    Code: ansible/roles/k3s/tasks/apparmor/main.yml
+    Code: roles/k3s/tasks/apparmor/main.yml
     Assertion: the real enable task rejects a changed distro declaration before
     checking/installing userspace or writing any policy. Only the input is local.
     Method: include the main tasks in check mode with an unsupported stock file.
@@ -114,13 +110,7 @@ def test_unknown_distro_declaration_fails_before_installation(tmp_path: Path) ->
     stock.write_text("profile runc /new/distro/runc flags=(unconfined) { userns, }\n")
     result = run_tasks(
         tmp_path,
-        [
-            {
-                "ansible.builtin.include_tasks": str(
-                    ROOT / "ansible/roles/k3s/tasks/apparmor/main.yml"
-                )
-            }
-        ],
+        [{"ansible.builtin.include_tasks": str(ROOT / "roles/k3s/tasks/apparmor/main.yml")}],
         {
             "k3s_apparmor_distro_profile": str(stock),
             "k3s_apparmor_enabled": True,
@@ -143,7 +133,7 @@ def test_rollback_preserves_operator_disable_marker_without_module_state(
 ) -> None:
     """Only module-owned state authorizes rollback to remove a distro disable marker.
 
-    Code: ansible/roles/k3s/tasks/apparmor/disable.yml
+    Code: roles/k3s/tasks/apparmor/disable.yml
     Assertion: an operator's symlink alone is untouched and reports no changes.
     AppArmor is off so no kernel policy is loaded.
     """
@@ -152,13 +142,7 @@ def test_rollback_preserves_operator_disable_marker_without_module_state(
     paths["disable"].symlink_to(paths["stock"])
     result = run_tasks(
         tmp_path,
-        [
-            {
-                "ansible.builtin.include_tasks": str(
-                    ROOT / "ansible/roles/k3s/tasks/apparmor/disable.yml"
-                )
-            }
-        ],
+        [{"ansible.builtin.include_tasks": str(ROOT / "roles/k3s/tasks/apparmor/disable.yml")}],
         {
             "k3s_apparmor_profile": str(paths["profile"]),
             "k3s_apparmor_loaded_stamp": str(paths["stamp"]),
@@ -182,12 +166,12 @@ def test_load_reconciliation_checks_kernel_presence_and_file_changes(
 ) -> None:
     """Reload if the kernel lost runc or template repair restored identical content.
 
-    Code: ansible/roles/k3s/tasks/apparmor/enable.yml (load-needed task)
+    Code: roles/k3s/tasks/apparmor/enable.yml (load-needed task)
     Assertion: a matching completed-load stamp is insufficient in either case;
     unchanged file, symlink, stamp and loaded policy remain a no-op.
     Method: execute the actual production decision task with boundary facts.
     """
-    tasks = yaml.safe_load((ROOT / "ansible/roles/k3s/tasks/apparmor/enable.yml").read_text())
+    tasks = yaml.safe_load((ROOT / "roles/k3s/tasks/apparmor/enable.yml").read_text())
     decision = next(
         task
         for task in tasks
@@ -219,11 +203,11 @@ def test_load_reconciliation_checks_kernel_presence_and_file_changes(
 def test_boot_loader_must_be_persistently_enabled(tmp_path: Path, status: str | None) -> None:
     """Reject boot paths that cannot load the module policy before k3s.
 
-    Code: ansible/roles/k3s/tasks/apparmor/main.yml (boot-loader assertion)
+    Code: roles/k3s/tasks/apparmor/main.yml (boot-loader assertion)
     Assertion: only a persistently enabled AppArmor service is accepted.
     Method: execute the real assertion with systemd unit-facts boundary data.
     """
-    tasks = yaml.safe_load((ROOT / "ansible/roles/k3s/tasks/apparmor/main.yml").read_text())
+    tasks = yaml.safe_load((ROOT / "roles/k3s/tasks/apparmor/main.yml").read_text())
     validation = next(task["block"] for task in tasks if "block" in task)
     guard = next(
         task for task in validation if task["name"] == "Require persistent AppArmor boot loading"

@@ -1,9 +1,10 @@
 """Cluster composition VM contract: one initial hub and two agents in one tofu config.
 
-The caller composition in tests/vm/fixture/cluster/main.tf wires both agents to
-``head = module.hub.head``, so OpenTofu applies the hub first and the agents in
-parallel. Token secrecy in the verbose output is proven by the Molecule ``cluster``
-scenario, and in the state by ``phases.tftest.hcl``. Run with
+The caller composition in tests/vm/fixture/cluster/main.tf chains ansible-role runs per
+node (``infra.k3s.host``, then ``infra.k3s.k3s``); both agents' k3s runs name the inventory
+host ``hub`` as ``head`` and depend on the hub's, so OpenTofu applies the hub first and
+the agents in parallel. Token secrecy in the verbose output is proven by the Molecule
+``cluster`` scenario, and in the state by ansible-role's own tests (inputs only). Run with
 ``K3SB_VM_TESTS=1 pytest tests/vm`` (see tests/vm/README.md for the libvirt wrapper and
 timeout).
 """
@@ -26,6 +27,8 @@ from conftest import (  # pylint: disable=import-error
     FIXTURE_DIR,
     K3S_VERSION,
     SHORT_TIMEOUT,
+    ANSIBLE_ROLE_SOURCE,
+    REPO_ROOT,
     command,
     management_cidr,
     probe,
@@ -63,6 +66,8 @@ def cluster(vm_factory: Any, tmp_path_factory: pytest.TempPathFactory) -> Iterat
         variables.write_text(
             json.dumps(
                 {
+                    "ansible_role_source": ANSIBLE_ROLE_SOURCE,
+                    "collection_source": str(REPO_ROOT),
                     "hub": {"host": hub.host_name, "host_generation": hub.instance_name},
                     "agents": {
                         agent.name_suffix: {
@@ -78,8 +83,15 @@ def cluster(vm_factory: Any, tmp_path_factory: pytest.TempPathFactory) -> Iterat
                 }
             )
         )
+        # The module source is a variable: init needs it too.
         init = command(
-            "tofu", "init", "-backend=false", cwd=CLUSTER_DIR, env=env, timeout=SHORT_TIMEOUT
+            "tofu",
+            "init",
+            "-backend=false",
+            f"-var-file={variables}",
+            cwd=CLUSTER_DIR,
+            env=env,
+            timeout=SHORT_TIMEOUT,
         )
         assert init.returncode == 0, init.stdout + init.stderr
         tofu = ("-auto-approve", "-no-color", f"-state={state}", f"-var-file={variables}")

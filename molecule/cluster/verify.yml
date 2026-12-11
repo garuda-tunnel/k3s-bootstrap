@@ -188,7 +188,7 @@
           - k3sb_run.rc != 0
           - >-
             k3sb_run.stdout is regex(
-              'TASK \[preflight : Refuse a managed firewall that would drop cluster peers\]')
+              'TASK \[infra.k3s.preflight : Refuse a managed firewall that would drop cluster peers\]')
           - k3sb_refusal | join('') is search('192\.168\.122\.')
           - k3sb_refusal | join('') is search('k3sb-molecule-(server|agent)')
 

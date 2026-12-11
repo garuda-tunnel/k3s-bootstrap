@@ -1,23 +1,41 @@
 ---
-# Module inputs every scenario instance starts from, as a caller of the
-# module would pass them. An instance overrides them in its `k3s_node`
-# hostvar (molecule.yml); `k3s_head` names the instance it joins through.
-# Connection data (host, port, bootstrap user) comes from the instance; the
+# Collection inputs every scenario instance starts from, as a caller passes
+# them to ansible-role: one set per playbook, host step then k3s step. An
+# instance overrides them in its `k3s_node` hostvar (molecule.yml), each key
+# reaching the step(s) that take it; `ssh_user` there is its inventory user.
+# `k3s_head` names the instance it joins through (the k3s step's `head`).
+# Connection data (address, port, bootstrap user) comes from the instance; the
 # key is the one controller key of the run (shared/prepare.yml).
 k3sb_controller_key: "{{ lookup('ansible.builtin.env', 'MOLECULE_EPHEMERAL_DIRECTORY') }}/controller_key"
-k3sb_defaults:
+k3sb_project_dir: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+# Controller files of the collection runs (shared/tasks/apply.yml).
+k3sb_run_dir: "{{ lookup('ansible.builtin.env', 'MOLECULE_EPHEMERAL_DIRECTORY') }}/k3sb-run"
+k3sb_launch_chdir: "{{ k3sb_run_dir }}"
+k3sb_launch_env:
+  ANSIBLE_CONFIG: "{{ k3sb_project_dir }}/tests/ansible.cfg"
+  ANSIBLE_COLLECTIONS_PATH: "{{ k3sb_run_dir }}/collections"
+  SSH_AUTH_SOCK: ""
+  # Test-only: the shared stand's VMs can be CPU-starved for minutes, and the
+  # default 10 s connection timeout (12 s sudo prompt wait) then fails
+  # unchanged tasks as unreachable. Callers keep ansible-role's default.
+  ANSIBLE_TIMEOUT: "60"
+# The inventory user (ansible_user) of an instance without a `k3s_node.ssh_user`.
+k3sb_ssh_user: vagrant
+k3sb_host_vars:
   node_type: initial
-  ssh_user: vagrant
   kernel_modules: [br_netfilter]
   sysctls: {}
   extra_packages: []
-  k3s_version: "{{ lookup('ansible.builtin.file', lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') ~ '/tests/k3s-version.txt') | trim }}"
-  k3s_config: {}
   firewall_mode: managed
   api_trusted_cidrs: [192.168.122.1/32]
   node_trusted_cidrs: []
   cluster_cidrs: [10.42.0.0/16, 10.43.0.0/16]
   grow_root_filesystem: false
+  connection_timeout: 5m
+k3sb_k3s_vars:
+  node_type: initial
+  k3s_version: "{{ lookup('ansible.builtin.file', k3sb_project_dir ~ '/tests/k3s-version.txt') | trim }}"
+  k3s_config: {}
   apparmor_container_profile_fix: true
   connection_timeout: 5m
   readiness_timeout: 5m

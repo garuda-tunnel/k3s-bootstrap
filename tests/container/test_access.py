@@ -9,7 +9,8 @@ from typing import Any
 
 import pytest
 
-# Pytest puts the test directory on sys.path; pylint does not know about it.
+# Pytest puts the test directory and tests/ on sys.path; pylint does not know about it.
+from launch import install_modified  # pylint: disable=import-error
 from conftest import (  # pylint: disable=import-error
     SystemdHost,
     playbook_vars,
@@ -50,7 +51,7 @@ def test_creates_missing_ssh_user_and_verifies_its_login(systemd_host: SystemdHo
     """Verify access creates a missing ``ssh_user`` that can log in with its key and sudo.
 
     Validates: the access role and the new-access gate.
-    Code: ansible/roles/access/tasks/main.yml; ansible/k3s-node.yml (play ``Verify new access``)
+    Code: roles/access/tasks/main.yml; playbooks/host.yml (play ``Verify new access``)
 
     Assertion: the run exits 0, the account exists, and an SSH login as it runs ``sudo -n``.
 
@@ -73,7 +74,7 @@ def test_existing_user_keeps_uid_home_and_primary_group(systemd_host: SystemdHos
     """Verify access adopts a pre-existing user without altering uid, home or primary group.
 
     Validates: converge never rewrites an account the operator already created.
-    Code: ansible/roles/access/tasks/main.yml ("Create the SSH user when absent")
+    Code: roles/access/tasks/main.yml ("Create the SSH user when absent")
 
     Assertion: the playbook exits 0 and the account's ``getent passwd`` line (uid 1500, its
     home and the admins primary group) is identical afterwards. Changing identity attributes
@@ -102,7 +103,7 @@ def test_existing_distinct_keys_survive_when_a_new_key_is_added(
     """Verify authorization adds a requested key without removing an existing distinct key.
 
     Validates: the access role uses additive authorized-key management.
-    Code: ansible/roles/access/tasks/main.yml ("Authorize SSH keys")
+    Code: roles/access/tasks/main.yml ("Authorize SSH keys")
 
     Assertion: the key file ends as [key1, key2] after separate converges for each key.
     Removing key1 would revoke an existing operator's access.
@@ -120,41 +121,35 @@ def test_existing_distinct_keys_survive_when_a_new_key_is_added(
     assert authorized_keys(systemd_host.host, user) == [key1, key2]
 
 
-def test_invalid_sudoers_never_installed(systemd_host: SystemdHost) -> None:
+def test_invalid_sudoers_never_installed(systemd_host: SystemdHost, tmp_path: Path) -> None:
     """Verify a malformed sudoers template is rejected and never installed.
 
     Validates: sudoers content is validated before it replaces anything.
-    Code: ansible/roles/access/tasks/main.yml ("Install passwordless sudo access", visudo
-        validation); ansible/roles/access/templates/sudoers.j2
+    Code: roles/access/tasks/main.yml ("Install passwordless sudo access", visudo
+        validation); roles/access/templates/sudoers.j2
 
     Assertion: the playbook exits nonzero and /etc/sudoers.d/90-k3s-bootstrap does not exist.
     A broken sudoers file can lock every administrator out of sudo.
 
     Method:
-    1. Arrange: remove any existing sudoers drop-in; overwrite the staged template with junk.
+    1. Arrange: remove any existing sudoers drop-in; install a collection copy whose
+       template is junk.
     2. Act: run the preflight and access roles.
     3. Assert: nonzero exit and the drop-in path absent.
     """
     user = "accessinvalidsudo"
-    template = (
-        Path(__file__).resolve().parents[2]
-        / "ansible"
-        / "roles"
-        / "access"
-        / "templates"
-        / "sudoers.j2"
-    )
     assert systemd_host.host.run("rm -f /etc/sudoers.d/90-k3s-bootstrap").rc == 0
-    original = template.read_text()
-    try:
-        template.write_text("this is not sudoers\n")
-        result = run_access(
-            systemd_host,
-            user,
-            [systemd_host.key_path.with_suffix(".pub").read_text().strip()],
-        )
-    finally:
-        template.write_text(original)
+    collections = install_modified(
+        tmp_path, {"roles/access/templates/sudoers.j2": "this is not sudoers\n"}
+    )
+    result = run_playbook(
+        systemd_host,
+        playbook_vars(
+            ssh_user=user, authorized_keys=[systemd_host.key_path.with_suffix(".pub").read_text()]
+        ),
+        extra_args=("--tags", "preflight,access"),
+        collections=collections,
+    )
 
     assert result.returncode != 0, result.stdout + result.stderr
     assert systemd_host.host.run("test -e /etc/sudoers.d/90-k3s-bootstrap").rc != 0
@@ -166,7 +161,7 @@ def test_failed_new_access_check_keeps_bootstrap_access_and_sshd_unchanged(
     """Verify a user without a working key stops the run at the gate, before hardening.
 
     Validates: hardening runs only after a fresh key login as ``ssh_user`` succeeded.
-    Code: ansible/k3s-node.yml (play ``Verify new access``, tagged with ``ssh_hardening``)
+    Code: playbooks/host.yml (play ``Verify new access``, tagged with ``ssh_hardening``)
 
     Assertion: the run fails at the gate, no hardening drop-in exists and root key login
     still works. Hardening first would lock the operator out.

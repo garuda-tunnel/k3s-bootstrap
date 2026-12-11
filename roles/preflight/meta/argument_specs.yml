@@ -1,0 +1,59 @@
+---
+# Inputs of the role, checked by Ansible on role entry; see README.md for
+# what the role does. Render: ansible-doc -t role -r roles preflight
+argument_specs:
+  host:
+    short_description: Refuse an unsupported or unsafe host before the host playbook changes it
+    description: See README.md in this role.
+    options:
+      node_type:
+        description: What this node becomes; initial bootstraps the cluster (embedded etcd), server and agent join it.
+        type: str
+        required: true
+        choices: [initial, server, agent]
+      firewall_mode:
+        description: managed installs the isolated nftables gate on every node type; off touches nothing and refuses an existing collection firewall.
+        type: str
+        required: true
+        choices: [managed, 'off']
+      node_trusted_cidrs:
+        description: Peer node source CIDRs. Read by the peer-coverage guard on installed
+          servers; every other node's InternalIP must be contained in it before the
+          managed firewall is applied.
+        type: list
+        elements: str
+        required: true
+      sysctls:
+        description: Caller sysctls (name to value); keys owned by k3s must keep the k3s value.
+        type: dict
+        required: true
+      kernel_modules:
+        description: Kernel modules to load and persist besides br_netfilter, overlay and wireguard.
+        type: list
+        elements: str
+        required: true
+      grow_root_filesystem:
+        description: Grow the root partition and its ext4 or xfs filesystem to fill the disk.
+        type: bool
+        required: true
+  k3s:
+    short_description: Refuse an unsafe k3s change before the k3s playbook changes the node
+    description: See README.md in this role.
+    options:
+      node_type:
+        description: What this node becomes; initial bootstraps the cluster (embedded etcd), server and agent join through head.
+        type: str
+        required: true
+        choices: [initial, server, agent]
+      head:
+        description: Inventory name of a node that already runs the cluster as a server. Required for server and agent, absent for initial.
+        type: str
+      k3s_version:
+        description: Exact k3s pin, for example v1.36.5+k3s1.
+        type: str
+        required: true
+      k3s_config:
+        description: Extra keys for /etc/rancher/k3s/config.yaml. Read by the flannel-backend guard on
+          installed servers; collection-owned keys win; never secrets.
+        type: dict
+        required: true

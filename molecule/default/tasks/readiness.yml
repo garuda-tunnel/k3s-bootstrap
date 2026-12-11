@@ -111,7 +111,7 @@
     that:
       - item.rc != 0
       - >-
-        item.stdout is regex('TASK \[readiness : Fail naming the failed predicate\][^\n]*\n(?:(?!TASK \[)[\s\S])*?fatal:')
+        item.stdout is regex('TASK \[infra.k3s.readiness : Fail naming the failed predicate\][^\n]*\n(?:(?!TASK \[)[\s\S])*?fatal:')
   loop: ["{{ k3sb_readiness_world }}", "{{ k3sb_readiness_stopped }}", "{{ k3sb_readiness_foreign }}"]
 
 - name: Assert the time bounds

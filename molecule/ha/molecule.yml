@@ -1,0 +1,77 @@
+---
+dependency: {name: galaxy, enabled: false}
+driver:
+  name: vagrant
+  provider: {name: libvirt}
+  parallel: true
+platforms:
+  - &node
+    name: k3sb-molecule-ha-s1
+    box: ${K3SB_BOX:-cloud-image/ubuntu-26.04}
+    box_version: ${K3SB_BOX_VERSION:-20260927.0.0}
+    memory: 2048
+    cpus: 2
+    config_options: {synced_folder: false, vm.box_check_update: false}
+    provider_options:
+      uri: qemu:///system
+      driver: kvm
+      default_prefix: k3sb-molecule-
+      management_network_name: default
+      management_network_keep: true
+    # The dedicated data disk, /dev/vdb in the guest.
+    provider_raw_config_args: ["storage :file, :size => '4G'"]
+  - <<: *node
+    name: k3sb-molecule-ha-s2
+  - <<: *node
+    name: k3sb-molecule-ha-s3
+  - <<: *node
+    name: k3sb-molecule-ha-a1
+provisioner:
+  name: ansible
+  inventory:
+    group_vars:
+      all:
+        # The control-plane VIP kube-vip holds on the libvirt default network;
+        # prepare.yml refuses it while anything answers there.
+        k3sb_ha_vip: ${K3SB_HA_VIP:-192.168.122.250}
+    host_vars:
+      # Every node runs the managed firewall; peers and the controller live on
+      # 192.168.122.0/24. No CNI (flannel-backend: none) keeps every node
+      # NotReady, which `readiness: registered` accepts. The joiners reach the
+      # API through the VIP.
+      k3sb-molecule-ha-s1:
+        k3s_node:
+          node_type: initial
+          node_trusted_cidrs: [192.168.122.0/24]
+          k3s_config: &server_config
+            tls-san: ["${K3SB_HA_VIP:-192.168.122.250}"]
+            flannel-backend: none
+            disable-network-policy: true
+          readiness: registered
+          readiness_timeout: 10m
+      k3sb-molecule-ha-s2:
+        k3s_node: &server
+          node_type: server
+          node_trusted_cidrs: [192.168.122.0/24]
+          k3s_config: *server_config
+          join_address: ${K3SB_HA_VIP:-192.168.122.250}
+          readiness: registered
+          readiness_timeout: 10m
+        k3s_head: k3sb-molecule-ha-s1
+      k3sb-molecule-ha-s3:
+        k3s_node: *server
+        k3s_head: k3sb-molecule-ha-s1
+      k3sb-molecule-ha-a1:
+        k3s_node:
+          node_type: agent
+          node_trusted_cidrs: [192.168.122.0/24]
+          join_address: ${K3SB_HA_VIP:-192.168.122.250}
+          readiness: registered
+          readiness_timeout: 10m
+        k3s_head: k3sb-molecule-ha-s1
+  playbooks:
+    prepare: prepare.yml
+    converge: converge.yml
+    verify: verify.yml
+scenario:
+  test_sequence: [create, prepare, converge, idempotence, verify, destroy]

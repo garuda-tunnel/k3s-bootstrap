@@ -21,7 +21,7 @@ def test_distro_runc_policy_parses_and_disable_marker_prevents_duplicate_loads(
 ) -> None:
     """Pin the parser contract used by AppArmor boot/reload and package postinst.
 
-    Code: ansible/roles/k3s/templates/apparmor/runc.j2, tasks/apparmor/enable.yml
+    Code: roles/k3s/templates/apparmor/runc.j2, tasks/apparmor/enable.yml
     Assertion: the native distro ABI/body parses after extension, directory
     processing exposes exactly one runc, explicit parsing skips disabled stock,
     and removing the disable marker makes stock visible again.

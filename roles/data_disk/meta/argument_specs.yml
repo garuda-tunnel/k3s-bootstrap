@@ -1,0 +1,26 @@
+---
+# Inputs of infra.k3s.data_disk, checked by Ansible on role entry; see README.md
+# for what the role does. Defaults live in playbooks/group_vars/all.yml
+# (argument specs only document them). Render: ansible-doc -t role -r roles data_disk
+argument_specs:
+  main:
+    short_description: Format a dedicated disk and mount it at the k3s data directory
+    description: See README.md in this role.
+    options:
+      data_disk_device:
+        description: >-
+          Block device of the data disk, a path under /dev (prefer a stable
+          /dev/disk/by-id/ path). Formatted only when it holds no signature at all.
+        type: str
+        required: true
+      data_disk_fstype:
+        description: Filesystem created on an empty device; an existing filesystem must already be of this type.
+        type: str
+        choices: [ext4, xfs]
+        default: ext4
+      data_disk_mount:
+        description: >-
+          Absolute path the disk is mounted at (fstab, by UUID). Refused while it is
+          an unmounted, non-empty directory.
+        type: str
+        default: /var/lib/rancher/k3s

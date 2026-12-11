@@ -1,0 +1,12 @@
+---
+# infra.k3s.kube_vip: installs the kube-vip control-plane VIP manifest on
+# server nodes, before infra.k3s.k3s starts k3s (limit it to the servers).
+# Launched by ansible-role; see README.md in this directory.
+- name: Kube-vip
+  hosts: all
+  # No facts are read; the role validates its inputs on the controller before
+  # its first task that reaches the node.
+  gather_facts: false
+  become: true
+  roles:
+    - kube_vip

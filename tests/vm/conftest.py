@@ -1,8 +1,9 @@
-"""Fixtures for the opt-in Vagrant module integration tier.
+"""Fixtures for the opt-in Vagrant integration tier of the ansible-role chain.
 
 Stands come up in two bounded stages — provision (a Vagrant-managed
 libvirt VM from the template under tests/vm/vagrant/, one directory per
-stand) and bootstrap (one `tofu apply` of the whole module) — each teed
+stand) and bootstrap (one `tofu apply` of the chain in fixture/main.tf: ansible-role
+runs infra.k3s.host, then infra.k3s.k3s) — each teed
 live to its own numbered log under /tmp/k3sb-vm-logs so a broken stand
 is visible within minutes. Role behaviour is intentionally covered by Molecule;
 only module-level contracts stay here. Run with ``K3SB_VM_TESTS=1 pytest tests/vm``.
@@ -86,8 +87,13 @@ DB_PATH = "/var/lib/rancher/k3s/server/db"
 # The task that writes an agent's bootstrap token, printed only after the
 # head minted it: killing the apply here leaves a minted token behind with
 # no run left to delete it, the controller-death case its TTL covers.
-TOKEN_MINTED_MARKER = "TASK [k3s : Write the join token file]"
-CONVERGE_ADDR = "module.k3s_bootstrap.terraform_data.converge"
+TOKEN_MINTED_MARKER = "TASK [infra.k3s.k3s : Write the join token file]"
+# The k3s step's ansible-role resource: the one that mints and writes the join token.
+CONVERGE_ADDR = "module.k3s.terraform_data.run"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+# ansible-role v1.0.0 as an OpenTofu module source, for example
+# git::https://<host>/<group>/ansible-role.git?ref=v1.0.0 (tests/vm/README.md).
+ANSIBLE_ROLE_SOURCE = os.environ.get("K3SB_ANSIBLE_ROLE_SOURCE", "")
 
 
 def command(
@@ -320,7 +326,15 @@ class VmStand:  # pylint: disable=too-many-instance-attributes
     def refresh_outputs(self) -> None:
         """Read the applied module outputs used by later real-host probes."""
         result, log = self.run_logged(
-            "output", SHORT_TIMEOUT, ["tofu", "output", "-json", f"-state={self.state}"]
+            "output",
+            SHORT_TIMEOUT,
+            [
+                "tofu",
+                "output",
+                "-json",
+                f"-state={self.state}",
+                f"-var-file={self.write_variables()}",
+            ],
         )
         if result.returncode != 0:
             pytest.fail(f"stage output failed after {SHORT_TIMEOUT}s; log: {log}\n{tail(log)}")
@@ -544,11 +558,14 @@ def assert_converge_interrupted(stand: Any) -> None:
     so a retry would be a no-op and prove nothing. The `state show`
     output is never printed: it carries the module inputs.
     """
-    listed = stand.tofu("state", "list", f"-state={stand.state}")
+    variables_file = f"-var-file={stand.write_variables()}"
+    listed = stand.tofu("state", "list", f"-state={stand.state}", variables_file)
     assert listed.returncode == 0, listed.stdout + listed.stderr
     if CONVERGE_ADDR not in listed.stdout.split():
         return
-    shown = stand.tofu("state", "show", "-no-color", f"-state={stand.state}", CONVERGE_ADDR)
+    shown = stand.tofu(
+        "state", "show", "-no-color", f"-state={stand.state}", variables_file, CONVERGE_ADDR
+    )
     assert shown.returncode == 0, shown.stderr
     if "(tainted)" not in shown.stdout:
         pytest.fail(
@@ -601,6 +618,8 @@ def new_stand(
         vagrant_dir=vagrant_dir,
         state=work_dir / "terraform.tfstate",
         variables={
+            "ansible_role_source": ANSIBLE_ROLE_SOURCE,
+            "collection_source": str(REPO_ROOT),
             "name_suffix": name_suffix,
             "host": "",
             "host_generation": "",
@@ -621,7 +640,10 @@ def new_stand(
     )
     announce(stand)
     initialized, init_log = stand.run_logged(
-        "init", SHORT_TIMEOUT, ["tofu", "init", "-backend=false", "-no-color"]
+        "init",
+        SHORT_TIMEOUT,
+        # The module source is a variable: init needs it too.
+        ["tofu", "init", "-backend=false", "-no-color", f"-var-file={stand.write_variables()}"],
     )
     if initialized.returncode != 0:
         pytest.fail(f"stage init failed after {SHORT_TIMEOUT}s; log: {init_log}\n{tail(init_log)}")
@@ -636,6 +658,10 @@ def _vm_tests_enabled() -> None:
     """
     if os.environ.get("K3SB_VM_TESTS") != "1":
         pytest.skip("set K3SB_VM_TESTS=1 to create the manual local VM test fixture")
+    if not ANSIBLE_ROLE_SOURCE:
+        pytest.fail(
+            "K3SB_VM_TESTS=1 needs K3SB_ANSIBLE_ROLE_SOURCE (the ansible-role module source)"
+        )
 
 
 @pytest.fixture(scope="module")

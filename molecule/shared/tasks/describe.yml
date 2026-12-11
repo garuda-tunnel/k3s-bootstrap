@@ -1,35 +1,67 @@
 ---
-# Compute the module variables of one instance exactly as a caller of the
-# module passes them. Input: k3sb_instance (inventory name). Output fact:
-# k3sb_node_vars. Node and head connections both use the one controller key
-# that prepare.yml authorized on every instance; the instance's own login key
-# is also passed on, as the module's authorized key for ssh_user.
+# Compute the inputs of one instance exactly as a caller passes them to
+# ansible-role. Input: k3sb_instance (inventory name); optional k3sb_apply_vars
+# (dict merged over the instance's inputs). Output facts: k3sb_inventory (every
+# instance of the scenario, as ansible-role's `hosts`: the target and any head
+# for delegation), k3sb_step_vars ({host: ..., k3s: ...}, the extra vars of each
+# playbook). Every instance is reached with the one controller key that
+# prepare.yml authorized; the instance's own login key is passed on as the
+# authorized key of its inventory user.
 - name: Read the instance login public key
   ansible.builtin.slurp:
     src: "/home/{{ hostvars[k3sb_instance].ansible_user }}/.ssh/authorized_keys"
   delegate_to: "{{ k3sb_instance }}"
   register: k3sb_login_key_file
 
-- name: Compute the module variables of the instance
+- name: Compute the inventory and the inputs of the instance
   vars:
     k3sb_inst: "{{ hostvars[k3sb_instance] }}"
-    k3sb_head_name: "{{ k3sb_inst.k3s_head | default('') }}"
+    k3sb_overrides: >-
+      {{ (k3sb_inst.k3s_node | default({}))
+         | combine(k3sb_apply_vars | default({}), recursive=True) }}
     k3sb_keys: >-
       {{ (k3sb_login_key_file.content | b64decode).splitlines()
          | map('trim') | reject('equalto', '') | reject('match', '#') | list }}
-    k3sb_head_vars: >-
-      {{ {'host': hostvars[k3sb_head_name].ansible_host,
-          'port': hostvars[k3sb_head_name].ansible_port | default(22) | int,
-          'user': (hostvars[k3sb_head_name].k3s_node | default({})).ssh_user | default(k3sb_defaults.ssh_user)}
-         if k3sb_head_name != '' else none }}
-  ansible.builtin.set_fact:
-    k3sb_node_vars: >-
-      {{ k3sb_defaults
-         | combine(k3sb_inst.k3s_node | default({}), recursive=True)
-         | combine({'host': k3sb_inst.ansible_host,
-                    'port': k3sb_inst.ansible_port | default(22) | int,
-                    'bootstrap_user': k3sb_inst.ansible_user,
-                    'ssh_private_key_file': k3sb_controller_key,
-                    'host_key_check': false,
-                    'authorized_keys': k3sb_keys,
-                    'head': k3sb_head_vars}) }}
+    k3sb_host_names: "{{ k3sb_host_vars.keys() | list + ['bootstrap_user', 'authorized_keys'] }}"
+    k3sb_k3s_names: "{{ k3sb_k3s_vars.keys() | list + ['bootstrap_user', 'head', 'join_address', 'readiness'] }}"
+    k3sb_common:
+      bootstrap_user: "{{ k3sb_inst.ansible_user }}"
+  block:
+    - name: Refuse an override no playbook takes
+      ansible.builtin.assert:
+        that: k3sb_unknown | length == 0
+        fail_msg: "No step takes the overrides {{ k3sb_unknown }} of {{ k3sb_instance }}."
+      vars:
+        k3sb_unknown: "{{ k3sb_overrides.keys() | difference(k3sb_host_names + k3sb_k3s_names + ['ssh_user']) }}"
+
+    - name: Start the inventory of this launch
+      ansible.builtin.set_fact:
+        k3sb_inventory_hosts: {}
+
+    - name: Collect the inventory entry of every instance
+      # ansible-role's inventory entry: address, port, the permanent user, the
+      # key path and the host-key policy (unchecked: every VM is new).
+      ansible.builtin.set_fact:
+        k3sb_inventory_hosts: >-
+          {{ k3sb_inventory_hosts | combine({item: {
+               'ansible_host': hostvars[item].ansible_host,
+               'ansible_port': hostvars[item].ansible_port | default(22) | int,
+               'ansible_user': (hostvars[item].k3s_node | default({})).ssh_user | default(k3sb_ssh_user),
+               'ansible_ssh_private_key_file': k3sb_controller_key,
+               'ansible_host_key_checking': false,
+               'ansible_ssh_common_args': '-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null'}}) }}
+      loop: "{{ groups['all'] }}"
+
+    - name: Split the inputs between the host and k3s steps
+      ansible.builtin.set_fact:
+        k3sb_inventory: {all: {hosts: "{{ k3sb_inventory_hosts }}"}}
+        k3sb_step_vars:
+          host: >-
+            {{ k3sb_host_vars | combine(k3sb_common, {'authorized_keys': k3sb_keys})
+               | combine(k3sb_overrides | dict2items | selectattr('key', 'in', k3sb_host_names)
+                         | items2dict, recursive=True) }}
+          k3s: >-
+            {{ k3sb_k3s_vars | combine(k3sb_common)
+               | combine({'head': k3sb_inst.k3s_head} if k3sb_inst.k3s_head is defined else {})
+               | combine(k3sb_overrides | dict2items | selectattr('key', 'in', k3sb_k3s_names)
+                         | items2dict, recursive=True) }}

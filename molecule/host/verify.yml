@@ -135,7 +135,7 @@
         k3sb_variant_vars:
           kernel_modules: [br_netfilter, tcp_bbr, af_packet, tcp_bic, k3sb_no_such_module]
           sysctls: {vm.max_map_count: '131072'}
-        k3sb_reject_task: 'preflight : Check that every required kernel module can be loaded'
+        k3sb_reject_task: 'infra.k3s.preflight : Check that every required kernel module can be loaded'
         k3sb_reject_item: k3sb_no_such_module
 
     - name: Assert the refused run kept the converged sysctls

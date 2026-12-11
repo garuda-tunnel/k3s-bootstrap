@@ -1,0 +1,31 @@
+---
+- name: Refuse a VIP that is already in use
+  # The libvirt default DHCP range can hand the VIP to another guest; kube-vip
+  # would then fight it by ARP and every check through the VIP would lie.
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Ping the VIP from the controller
+      ansible.builtin.command:
+        argv: [ping, -c, '2', -W, '1', "{{ k3sb_ha_vip }}"]
+      register: k3sb_vip_ping
+      changed_when: false
+      failed_when: false
+
+    - name: Assert the collision probe completed without an error
+      ansible.builtin.assert:
+        that: k3sb_vip_ping.rc in [0, 1]
+        fail_msg: >-
+          VIP collision probe failed (rc={{ k3sb_vip_ping.rc }}):
+          {{ k3sb_vip_ping.stderr | default(k3sb_vip_ping.msg | default('ping execution failed')) }}
+
+    - name: Assert nothing answers at the VIP
+      ansible.builtin.assert:
+        that: k3sb_vip_ping.rc == 1
+        fail_msg: >-
+          {{ k3sb_ha_vip }} answers ping before kube-vip runs; set K3SB_HA_VIP to a free
+          address on the libvirt default network.
+
+- name: Authorize the controller key
+  ansible.builtin.import_playbook: ../shared/prepare.yml

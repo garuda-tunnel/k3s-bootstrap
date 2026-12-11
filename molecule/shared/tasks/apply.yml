@@ -1,25 +1,101 @@
 ---
-# Apply the real module playbook to one instance from the controller, with the
-# launch of the module's main.tf `local-exec`: the same command, the node's
-# inputs as one JSON string in K3SB_VARS and ANSIBLE_CONFIG. Test-only overrides,
-# named here: ANSIBLE_COLLECTIONS_PATH is blanked because Molecule exports its
-# own (user directory) into every child, and SSH_AUTH_SOCK is blanked so no
-# agent can stand in for the controller key. See launch.yml for how the run is
-# judged. Inputs: k3sb_instance (inventory name); optional k3sb_apply_vars (dict
-# merged over the instance's module variables), k3sb_apply_args (extra
-# ansible-playbook arguments, for example -vvv) and k3sb_apply_may_fail.
-- name: Compute the module variables of the instance
+# Apply the collection to one instance from the controller as a caller's chain
+# of two ansible-role runs does: infra.k3s.host, then infra.k3s.k3s (only after
+# the host step succeeded). Each run is launched like tests/launch.py (and
+# ansible-role's scripts/run.sh): the working tree installed with
+# `ansible-galaxy collection install --no-deps`, then `ansible-playbook <fqcn>
+# -i inventory.json --limit @limit -e @vars.json` with ANSIBLE_CONFIG
+# (tests/ansible.cfg) and ANSIBLE_COLLECTIONS_PATH on the install directory.
+# Test-only overrides (shared/vars/module_vars.yml, k3sb_launch_env):
+# SSH_AUTH_SOCK is blanked so no agent can stand in for the controller key, and
+# ANSIBLE_TIMEOUT is raised for the loaded stand. See launch.yml for how each run is judged.
+# Inputs: k3sb_instance (inventory name); optional k3sb_apply_vars (dict merged
+# over the instance's inputs, each key reaching the step that takes it),
+# k3sb_apply_args (extra ansible-playbook arguments of both runs, for example
+# -vvv), k3sb_apply_may_fail and k3sb_apply_addons (list of {playbook, vars}:
+# addon playbooks such as infra.k3s.data_disk, launched in order between the
+# host and k3s runs, each only after every earlier run succeeded). Output:
+# k3sb_run, every run as one result: stdout/stderr concatenated, rc of the last
+# run, changed if any changed.
+- name: Compute the run inputs of the instance
   ansible.builtin.include_tasks: describe.yml
 
-- name: Launch ansible/k3s-node.yml like the module does
+- name: Install the collection from the working tree
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python | dirname }}/ansible-galaxy"
+      - collection
+      - install
+      - --no-deps
+      - --force
+      - -p
+      - "{{ k3sb_run_dir }}/collections"
+      - "{{ k3sb_project_dir }}"
+  environment:
+    ANSIBLE_CONFIG: "{{ k3sb_project_dir }}/tests/ansible.cfg"
+  changed_when: false
+
+- name: Write the inventory, limit and inputs of the runs
+  ansible.builtin.copy:
+    content: "{{ item.content }}"
+    dest: "{{ k3sb_run_dir }}/{{ item.name }}"
+    mode: '0600'
+  loop:
+    - {name: inventory.json, content: "{{ k3sb_inventory | to_json }}"}
+    - {name: limit, content: "{{ k3sb_instance }}"}
+    - {name: host.json, content: "{{ k3sb_step_vars.host | to_json }}"}
+    - {name: k3s.json, content: "{{ k3sb_step_vars.k3s | to_json }}"}
+  loop_control:
+    label: "{{ item.name }}"
+  # Controller scratch files, not the system under test: never a change.
+  changed_when: false
+
+- name: Launch infra.k3s.host
   ansible.builtin.include_tasks: launch.yml
   vars:
-    k3sb_final_vars: "{{ k3sb_node_vars | combine(k3sb_apply_vars | default({}), recursive=True) }}"
-    k3sb_launch_chdir: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
-    k3sb_module_command: 'uv run --no-project --with-requirements ansible/requirements.txt ansible-playbook -i localhost, ansible/k3s-node.yml -e "$K3SB_VARS"'
-    k3sb_launch_command: "{{ ([k3sb_module_command] + (k3sb_apply_args | default([]) | map('quote') | list)) | join(' ') }}"
-    k3sb_launch_env:
-      K3SB_VARS: "{{ k3sb_final_vars | to_json }}"
-      ANSIBLE_CONFIG: "{{ k3sb_launch_chdir }}/ansible/ansible.cfg"
-      ANSIBLE_COLLECTIONS_PATH: ""
-      SSH_AUTH_SOCK: ""
+    k3sb_launch_command: >-
+      {{ ([ansible_playbook_python | dirname ~ '/ansible-playbook', 'infra.k3s.host',
+            '-i', k3sb_run_dir ~ '/inventory.json', '--limit', '@' ~ k3sb_run_dir ~ '/limit',
+            '-e', '@' ~ k3sb_run_dir ~ '/host.json'] + k3sb_apply_args | default([]))
+          | map('quote') | join(' ') }}
+
+- name: Keep the host run
+  ansible.builtin.set_fact:
+    k3sb_host_run: "{{ k3sb_run }}"
+    k3sb_addon_runs: []
+    k3sb_k3s_run: {}
+
+- name: Launch the addon playbooks in order after a successful host run
+  ansible.builtin.include_tasks: addon.yml
+  loop: "{{ k3sb_apply_addons | default([]) }}"
+  loop_control:
+    loop_var: k3sb_addon
+    label: "{{ k3sb_addon.playbook }}"
+  when: k3sb_host_run.rc == 0
+
+- name: Launch infra.k3s.k3s after a successful host run and addons
+  ansible.builtin.include_tasks: launch.yml
+  vars:
+    k3sb_launch_command: >-
+      {{ ([ansible_playbook_python | dirname ~ '/ansible-playbook', 'infra.k3s.k3s',
+            '-i', k3sb_run_dir ~ '/inventory.json', '--limit', '@' ~ k3sb_run_dir ~ '/limit',
+            '-e', '@' ~ k3sb_run_dir ~ '/k3s.json'] + k3sb_apply_args | default([]))
+          | map('quote') | join(' ') }}
+  when: &k3sb_k3s_due
+    - k3sb_host_run.rc == 0
+    - k3sb_addon_runs | rejectattr('rc', 'equalto', 0) | list | length == 0
+
+- name: Keep the k3s run
+  ansible.builtin.set_fact:
+    k3sb_k3s_run: "{{ k3sb_run }}"
+  when: *k3sb_k3s_due
+
+- name: Combine every run into k3sb_run
+  vars:
+    k3sb_runs: "{{ [k3sb_host_run] + k3sb_addon_runs + ([k3sb_k3s_run] if k3sb_k3s_run else []) }}"
+  ansible.builtin.set_fact:
+    k3sb_run:
+      rc: "{{ (k3sb_runs | last).rc }}"
+      stdout: "{{ k3sb_runs | map(attribute='stdout') | join('\n') }}"
+      stderr: "{{ k3sb_runs | map(attribute='stderr') | join('\n') }}"
+      changed: "{{ k3sb_runs | select('changed') | list | length > 0 }}"

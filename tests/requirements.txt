@@ -1,5 +1,6 @@
-# The controller toolchain the module itself launches (one pin source).
--r ../ansible/requirements.txt
+# The controller toolchain ansible-role launches (its requirements.txt pin).
+ansible==14.5.0
+ansible-core==2.21.5
 pytest==9.1.1
 pytest-testinfra==10.2.2
 ansible-lint==26.10.1

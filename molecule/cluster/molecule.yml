@@ -27,8 +27,8 @@ provisioner:
   inventory:
     host_vars:
       k3sb-molecule-cluster-init:
-        # A head user other than the joining nodes' ssh_user: delegated head
-        # tasks must connect as head.user. Every node runs the managed
+        # A head user other than the joining nodes' inventory user: delegated
+        # head tasks must connect as the head's own inventory user. Every node runs the managed
         # firewall; peers and the controller live on the shared management
         # network 192.168.122.0/24, and node trust also carries the joiners'
         # API traffic.

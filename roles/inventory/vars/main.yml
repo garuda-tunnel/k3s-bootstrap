@@ -1,0 +1,19 @@
+---
+# One module of each pinned collection the roles use.
+inventory_required_modules: [ansible.posix.sysctl, community.general.modprobe]
+inventory_duration_units: {s: 1, m: 60, h: 3600}
+# k3s_config keys the k3s role owns (join data, server/cluster-init, the
+# kubeconfig access) or that bypass the datastore safety checks.
+inventory_reserved_k3s_config_keys:
+  - token
+  - token-file
+  - agent-token
+  - agent-token-file
+  - server
+  - cluster-init
+  - write-kubeconfig-mode
+  - write-kubeconfig-group
+  - data-dir
+  - datastore-endpoint
+  - cluster-reset
+  - cluster-reset-restore-path

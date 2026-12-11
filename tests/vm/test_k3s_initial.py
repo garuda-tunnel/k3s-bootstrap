@@ -1,4 +1,4 @@
-"""Initial-node module contract.
+"""Initial-node contract of the ansible-role chain.
 
 The role-level contracts of an `initial` node (etcd datastore, kubeconfig
 group, input rejections, no-op reconverge, config-change restart) live in
@@ -24,10 +24,11 @@ pytestmark = pytest.mark.vm
 def test_destroying_bootstrap_resource_keeps_k3s(vm_factory: Any) -> None:
     """Verify a module apply yields a Ready node, and destroying it leaves k3s and its data.
 
-    Validates: the whole module apply (the controller-side playbook run) produces a working
-    initial node; ``tofu destroy -target`` removes only the bootstrap bookkeeping, not the host.
-    Code: main.tf (terraform_data resources have no destroy-time provisioners);
-        ansible/k3s-node.yml
+    Validates: the chain apply (ansible-role runs of the host and k3s playbooks) produces a
+    working initial node; ``tofu destroy -target`` removes only the run bookkeeping, not the
+    host.
+    Code: tests/vm/fixture/main.tf (ansible-role's terraform_data has no destroy-time
+        provisioner); playbooks/host.yml; playbooks/k3s.yml
 
     Assertion: after the apply ``kubectl get nodes`` shows Ready without NotReady and k3s is
     active. After the destroy k3s is still active and the config, CA, datastore inode, binary
@@ -37,7 +38,7 @@ def test_destroying_bootstrap_resource_keeps_k3s(vm_factory: Any) -> None:
     Method:
     1. Arrange: an initial stand (provision plus bootstrap); check the node; add a marker
        ConfigMap and take a snapshot.
-    2. Act: ``tofu destroy -target=module.k3s_bootstrap``.
+    2. Act: ``tofu destroy -target=module.host -target=module.k3s``.
     3. Assert: ``systemctl is-active k3s`` is "active" and the snapshot is unchanged.
     """
     with vm_factory() as stand:
@@ -59,7 +60,8 @@ def test_destroying_bootstrap_resource_keeps_k3s(vm_factory: Any) -> None:
             "destroy",
             "-auto-approve",
             "-no-color",
-            "-target=module.k3s_bootstrap",
+            "-target=module.host",
+            "-target=module.k3s",
             f"-state={stand.state}",
             f"-var-file={stand.work_dir / 'terraform.tfvars.json'}",
         )

@@ -92,9 +92,9 @@
     that:
       - k3sb_run is changed
       - >-
-        k3sb_run.stdout is regex('TASK \\[host : Grow the root partition\\][^\\n]*\\n(?:(?!TASK \\[)[\\s\\S])*?changed:')
+        k3sb_run.stdout is regex('TASK \\[infra.k3s.host : Grow the root partition\\][^\\n]*\\n(?:(?!TASK \\[)[\\s\\S])*?changed:')
       - >-
-        k3sb_run.stdout is regex('TASK \\[host : Report whether the root filesystem grew\\][^\\n]*\\n(?:(?!TASK \\[)[\\s\\S])*?changed:')
+        k3sb_run.stdout is regex('TASK \\[infra.k3s.host : Report whether the root filesystem grew\\][^\\n]*\\n(?:(?!TASK \\[)[\\s\\S])*?changed:')
       - k3sb_root_after.part | int > k3sb_root_before.part | int + 7000000000
       - k3sb_root_after.fs | int > k3sb_root_before.fs | int + 7000000000
       - k3sb_root_after.data == k3sb_root_before.data
@@ -115,9 +115,9 @@
     that:
       - k3sb_run is not changed
       - >-
-        k3sb_run.stdout is regex('TASK \\[host : Grow the root partition\\][^\\n]*\\n(?:(?!TASK \\[)[\\s\\S])*?skipping:')
+        k3sb_run.stdout is regex('TASK \\[infra.k3s.host : Grow the root partition\\][^\\n]*\\n(?:(?!TASK \\[)[\\s\\S])*?skipping:')
       - >-
-        k3sb_run.stdout is regex('TASK \\[host : Report whether the root filesystem grew\\][^\\n]*\\n(?:(?!TASK \\[)[\\s\\S])*?ok:')
+        k3sb_run.stdout is regex('TASK \\[infra.k3s.host : Report whether the root filesystem grew\\][^\\n]*\\n(?:(?!TASK \\[)[\\s\\S])*?ok:')
       - k3sb_root_again.fs | int == k3sb_root_after.fs | int
       - k3sb_root_again.data == k3sb_root_before.data
 

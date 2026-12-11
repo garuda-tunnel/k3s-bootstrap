@@ -1,0 +1,51 @@
+---
+# Entry point `k3s`: the inputs of infra.k3s.k3s. Types, required inputs and
+# choices are checked by meta/argument_specs.yml on entry; these asserts are
+# the rules that format cannot express. Nothing here changes a host.
+
+- name: Assert the head matches the node type
+  ansible.builtin.assert:
+    that: (node_type == 'initial') == (head | default(none) is none)
+    fail_msg: >-
+      head ({{ head | default(none) }}) is required for server and agent and forbidden for initial.
+
+- name: Assert the head is another host of the inventory
+  # Its connection comes from the inventory (delegate_to); an unknown name would
+  # otherwise surface later as an SSH error of a delegated task.
+  ansible.builtin.assert:
+    that:
+      - head in groups['all']
+      - head != inventory_hostname
+    fail_msg: >-
+      head ({{ head }}) must name another host of the inventory: the node that already
+      runs the cluster as a server, not {{ inventory_hostname }} itself.
+  when: head | default(none) is not none
+
+- name: Assert the k3s version is an exact pin
+  ansible.builtin.assert:
+    that: k3s_version is string and k3s_version is match('^v[0-9]+\.[0-9]+\.[0-9]+\+k3s[0-9]+$')
+    fail_msg: k3s_version must be an exact pin matching ^v[0-9]+\.[0-9]+\.[0-9]+\+k3s[0-9]+$, for example v1.33.0+k3s1.
+
+- name: Assert the readiness timeout format
+  ansible.builtin.assert:
+    that: readiness_timeout is match('^[1-9][0-9]*[smh]$')
+    fail_msg: readiness_timeout must match ^[1-9][0-9]*[smh]$, for example 30s, 10m or 1h.
+
+- name: Refuse k3s_config keys the collection owns or that bypass its data safety checks
+  # k3s also accepts the append form `key+`; the base name is compared.
+  ansible.builtin.assert:
+    that: >-
+      k3s_config.keys() | map('regex_replace', '\\+$', '') | intersect(inventory_reserved_k3s_config_keys)
+      | length == 0
+    fail_msg: >-
+      k3s_config must not set {{ inventory_reserved_k3s_config_keys | join(', ') }} (also
+      in the append form key+): the collection manages them, or they wipe or replace the
+      datastore outside its safety checks; found
+      {{ k3s_config.keys() | map('regex_replace', '\\+$', '') | intersect(inventory_reserved_k3s_config_keys) }}.
+
+- name: Derive the readiness bound
+  ansible.builtin.set_fact:
+    inventory_readiness_seconds: "{{ readiness_timeout[:-1] | int * inventory_duration_units[readiness_timeout[-1]] }}"
+
+- name: Check the toolchain and select the connection user
+  ansible.builtin.import_tasks: connection.yml

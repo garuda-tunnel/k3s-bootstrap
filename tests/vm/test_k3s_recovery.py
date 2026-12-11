@@ -51,7 +51,8 @@ def test_rerun_after_agent_join_killed_once_its_token_was_minted(vm_factory: Any
 
     Validates: an interrupted agent join recovers with unchanged inputs, and the token
     the dead run left behind expires within the module's TTL.
-    Code: main.tf (terraform_data.converge); ansible/roles/k3s/tasks/join_agent.yml
+    Code: tests/vm/fixture/main.tf (module.k3s, ansible-role's terraform_data.run);
+        roles/k3s/tasks/join_agent.yml
 
     Assertion: after the kill the converge resource is tainted or absent; the retry exits
     0, logs "Creation complete" for the converge, the cluster reports two Ready nodes, and

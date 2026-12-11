@@ -1,0 +1,115 @@
+---
+# Inputs of the playbooks, checked by Ansible on role entry; see README.md for
+# what the role does. Defaults live in playbooks/group_vars/all.yml (argument
+# specs only document them). Render: ansible-doc -t role -r roles inventory
+argument_specs:
+  host:
+    short_description: Validate the inputs of the host playbook and select the connection user
+    description: See README.md in this role.
+    options:
+      node_type:
+        description: What this node becomes; initial bootstraps the cluster (embedded etcd), server and agent join it.
+        type: str
+        required: true
+        choices: [initial, server, agent]
+      bootstrap_user:
+        description: SSH user available on the fresh node before the inventory user is provisioned.
+        type: str
+        default: root
+      authorized_keys:
+        description: Public SSH keys authorized for the inventory user (added, other keys kept); at least one, none blank.
+        type: list
+        elements: str
+        required: true
+      sysctls:
+        description: Additional sysctls (name to value); keys owned by k3s must keep the k3s value.
+        type: dict
+        default: {}
+      kernel_modules:
+        description: Kernel modules to load and persist besides br_netfilter, overlay and wireguard.
+        type: list
+        elements: str
+        default: []
+      extra_packages:
+        description: Additional apt packages (state present), each matching ^[a-z0-9][a-z0-9+.-]+$;
+          listing qemu-guest-agent also enables and starts its service.
+        type: list
+        elements: str
+        default: []
+      firewall_mode:
+        description: managed installs the isolated nftables gate on every node type; off touches nothing and refuses an existing collection firewall.
+        type: str
+        choices: [managed, 'off']
+        default: managed
+      api_trusted_cidrs:
+        description: CIDRs that are not cluster nodes (controller, operators) allowed to reach the API and etcd ports.
+        type: list
+        elements: str
+        default: []
+      node_trusted_cidrs:
+        description: Peer node source CIDRs (their node-ip); required on server and agent nodes in managed mode.
+        type: list
+        elements: str
+        default: []
+      cluster_cidrs:
+        description: Pod and service CIDRs the cluster uses, the only cluster networks the managed firewall trusts; required in managed mode.
+        type: list
+        elements: str
+        default: []
+      grow_root_filesystem:
+        description: Grow the root partition and its ext4 or xfs filesystem to fill the disk; preflight refuses any other root layout.
+        type: bool
+        default: true
+      connection_timeout:
+        description: Bound for each SSH connection probe and for the reconnect after a first-install reboot, as <n>s, <n>m or <n>h.
+        type: str
+        default: 5m
+  k3s:
+    short_description: Validate the inputs of the k3s playbook and select the connection user
+    description: See README.md in this role.
+    options:
+      node_type:
+        description: What this node becomes; initial bootstraps the cluster (embedded etcd), server and agent join through head.
+        type: str
+        required: true
+        choices: [initial, server, agent]
+      head:
+        description: Inventory name of another host that already runs the cluster as a server; the join
+          token and the cluster identity are read from it over SSH. Required for server and agent, absent for initial.
+        type: str
+      join_address:
+        description: Address the node joins at (https://<join_address>:6443), for example a VIP or a mesh
+          address of the head; an IPv6 address is bracketed in the URL. Defaults to the head's inventory address.
+        type: str
+      k3s_version:
+        description: Exact k3s pin matching ^v[0-9]+\.[0-9]+\.[0-9]+\+k3s[0-9]+$, for example v1.33.0+k3s1.
+        type: str
+        required: true
+      readiness:
+        description: What the readiness check waits for after the k3s unit is active; ready requires the node's Ready
+          condition True, registered only its Node object (for a CNI installed later).
+        type: str
+        choices: [ready, registered]
+        default: ready
+      apparmor_container_profile_fix:
+        description: Extend the distro runc AppArmor attachment to k3s's embedded runc (see the k3s role README).
+        type: bool
+        default: true
+      bootstrap_user:
+        description: SSH user available on the node before the inventory user is provisioned.
+        type: str
+        default: root
+      connection_timeout:
+        description: Bound for each SSH connection probe and the head API wait, as <n>s, <n>m or <n>h.
+        type: str
+        default: 5m
+      readiness_timeout:
+        description: Bound for the k3s service start and for the readiness checks, as <n>s, <n>m or <n>h.
+        type: str
+        default: 10m
+      k3s_config:
+        description: Extra keys for /etc/rancher/k3s/config.yaml. Collection-owned keys and cluster-reset keys
+          are refused (also as key+); cluster-cidr and service-cidr (also as key+) must lie in a network the managed
+          firewall of the node trusts, cluster_cidrs or node_trusted_cidrs of the host step. Never secrets.
+        type: dict
+        default: {}

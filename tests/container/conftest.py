@@ -1,12 +1,12 @@
 """Provide Docker-backed fixtures for the container integration tier.
 
-The tier mirrors the module's deployment: pytest is the controller, a
+The tier mirrors a consumer's deployment: pytest is the controller, a
 systemd container (base image ``K3SB_CONTAINER_IMAGE``, default
 ``ubuntu:26.04``; the CI matrix also runs ``debian:13``, always with
 ``openssh-server``, ``sudo``, ``python3``) is a plain SSH target that
 never receives a copy of the repository, and ``run_playbook`` launches
-the real ``ansible/k3s-node.yml`` through ``uv run`` as the module
-does. Keep these attribute names stable:
+the installed collection's ``infra.k3s.host`` the way ansible-role does
+(``tests/launch.py``). Keep these attribute names stable:
 
     systemd_host.host          testinfra host (docker backend), for arrange and assert steps
     systemd_host.container_id  docker container id
@@ -20,7 +20,6 @@ session. This module does not test role behavior. Run with ``pytest tests/contai
 
 from __future__ import annotations
 
-import json
 import os
 import shlex
 import shutil
@@ -34,20 +33,19 @@ from typing import Any, Iterator
 import pytest
 import testinfra
 
+# tests/ is on the pytest pythonpath (pyproject.toml); pylint does not know about it.
+import launch  # pylint: disable=import-error
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
-PLAYBOOK = REPO_ROOT / "ansible" / "k3s-node.yml"
-# The module's local-exec command (main.tf), with the playbook path as a field.
-LAUNCH_COMMAND = (
-    "uv run --no-project --with-requirements ansible/requirements.txt "
-    'ansible-playbook -i localhost, {playbook} -e "$K3SB_VARS"'
-)
 # The fixture base image, one supported host per matrix leg; the tag
 # carries it so two bases never collide in the local Docker store.
 BASE_IMAGE = os.environ.get("K3SB_CONTAINER_IMAGE", "ubuntu:26.04")
 IMAGE_TAG = f"k3s-bootstrap-test:{BASE_IMAGE.replace(':', '-')}"
 SYSTEMD_WAIT_SECONDS = 60
 SSH_WAIT_SECONDS = 30
-PLAYBOOK_TIMEOUT_SECONDS = 600
+# Inventory-side inputs in the variable dicts of the tests: ansible-role turns them into
+# hostvars of the inventory, so run_playbook moves them there.
+INVENTORY_INPUTS = ("ssh_user", "host_key_check")
 
 
 @dataclass(frozen=True)
@@ -72,29 +70,27 @@ def run_docker(*args: str, check: bool = True) -> subprocess.CompletedProcess:
 
 
 def node_vars(node: SystemdHost) -> dict[str, Any]:
-    """Return the module inputs that address ``node`` as an initial node, as the module does."""
+    """Return valid ``host`` inputs for ``node`` as an initial node, plus its inventory inputs.
+
+    ``ssh_user`` and ``host_key_check`` are not playbook inputs: ``run_playbook`` turns them
+    into the node's inventory entry, as ansible-role does with ``hosts`` and
+    ``host_key_check``.
+    """
     return {
         "node_type": "initial",
-        "host": "127.0.0.1",
-        "port": node.ssh_port,
         "bootstrap_user": "root",
         "ssh_user": "controller",
-        "ssh_private_key_file": str(node.key_path),
         "host_key_check": False,
         "connection_timeout": "5s",
-        "readiness_timeout": "1m",
         "firewall_mode": "managed",
-        "k3s_config": {},
         "authorized_keys": [node.key_path.with_suffix(".pub").read_text().strip()],
         "sysctls": {},
         "kernel_modules": [],
         "extra_packages": [],
-        "k3s_version": "v1.33.0+k3s1",
         "api_trusted_cidrs": [],
-        "node_trusted_cidrs": [],
-        "cluster_cidrs": [],
+        "node_trusted_cidrs": ["192.0.2.0/24"],
+        "cluster_cidrs": ["10.42.0.0/16", "10.43.0.0/16"],
         "grow_root_filesystem": False,
-        "apparmor_container_profile_fix": True,
     }
 
 
@@ -110,8 +106,23 @@ def playbook_vars(**overrides: Any) -> dict[str, Any]:
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFRlc3RLZXlGb3JQcmVmbGlnaHQxMjM0NTY3ODkw test"
         ],
         "connection_timeout": "5m",
-        "readiness_timeout": "10m",
     } | overrides
+
+
+def inventory_entry(node: SystemdHost, user: str, host_key_check: bool) -> dict[str, Any]:
+    """Return ``node``'s hostvars exactly as ansible-role's ``local.inventory`` builds them."""
+    return {
+        "ansible_host": "127.0.0.1",
+        "ansible_port": node.ssh_port,
+        "ansible_user": user,
+        "ansible_ssh_private_key_file": str(node.key_path),
+        "ansible_host_key_checking": host_key_check,
+        "ansible_ssh_common_args": (
+            "-o StrictHostKeyChecking=yes"
+            if host_key_check
+            else "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+        ),
+    }
 
 
 def ssh_as(
@@ -142,40 +153,38 @@ def ssh_as(
     )
 
 
-def run_playbook(
+def run_playbook(  # pylint: disable=too-many-arguments
     node: SystemdHost,
     variables: dict[str, Any],
     *,
-    head: SystemdHost | None = None,
-    playbook: Path = PLAYBOOK,
+    head: SystemdHost | dict[str, Any] | None = None,
+    playbook: str | Path = "infra.k3s.host",
     extra_args: tuple[str, ...] = (),
+    collections: Path | None = None,
 ) -> subprocess.CompletedProcess:
-    """Launch the playbook from the controller against ``node`` without raising on its result.
+    """Launch ``playbook`` from the controller against ``node`` without raising on its result.
 
-    ``variables`` override the connection inputs of ``node_vars``; ``head`` turns the run
-    into a join through that container; ``extra_args`` go to ``ansible-playbook`` (for
-    example ``--tags``). Arrange steps on the node use ``node.host`` or ``docker exec``.
+    ``variables`` override ``node_vars``; ``head`` adds that container (with ``root`` as its
+    user), or that dict of hostvars, to the inventory as ``head`` and passes ``head: head``;
+    ``extra_args`` go to ``ansible-playbook`` (for example ``--tags``); ``collections``
+    replaces the session install. Arrange steps on the node use ``node.host`` or ``docker exec``.
     """
-    joined = {"head": {"host": "127.0.0.1", "port": head.ssh_port, "user": "root"}} if head else {}
-    merged = node_vars(node) | joined | variables
-    # The environment of the module's local-exec (main.tf). Test-only override: no SSH
-    # agent, so only the controller key can authenticate.
-    environment = os.environ | {
-        "K3SB_VARS": json.dumps(merged),
-        "ANSIBLE_CONFIG": str(REPO_ROOT / "ansible" / "ansible.cfg"),
-        "SSH_AUTH_SOCK": "",
-    }
-    command = LAUNCH_COMMAND.format(playbook=playbook.relative_to(REPO_ROOT))
-    command += "".join(f" {shlex.quote(arg)}" for arg in extra_args)
-    return subprocess.run(
-        command,
-        shell=True,
-        cwd=REPO_ROOT,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=PLAYBOOK_TIMEOUT_SECONDS,
+    merged = node_vars(node) | ({"head": "head"} if head else {}) | variables
+    user, host_key_check = (merged.pop(name) for name in INVENTORY_INPUTS)
+    hosts = {"node": inventory_entry(node, user, host_key_check)}
+    if isinstance(head, SystemdHost):
+        hosts["head"] = inventory_entry(head, "root", host_key_check)
+    elif head:
+        hosts["head"] = head
+    return launch.run_playbook(
+        str(playbook),
+        {"all": {"hosts": hosts}},
+        ["node"],
+        merged,
+        extra_args=extra_args,
+        # Test-only: no SSH agent, so only the controller key can authenticate.
+        env={"SSH_AUTH_SOCK": ""},
+        collections=collections,
     )
 
 
@@ -270,8 +279,8 @@ def start_host(key_path: Path) -> SystemdHost:
 @pytest.fixture(scope="session", name="controller_key")
 def fixture_controller_key(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Build the test image, then create the controller's ephemeral key (not copied anywhere)."""
-    if shutil.which("uv") is None or not PLAYBOOK.is_file():
-        pytest.fail(f"the controller needs uv on PATH and {PLAYBOOK}")
+    if shutil.which("ssh") is None:
+        pytest.fail("the controller needs the OpenSSH client on PATH")
     run_docker(
         "build",
         "--build-arg",

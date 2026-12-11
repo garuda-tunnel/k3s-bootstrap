@@ -1,9 +1,21 @@
-# Caller composition for test_cluster.py: one `initial`
-# hub and two agents applied in parallel through `head = module.hub.head`.
-# The VMs exist before tofu runs (Vagrant, one per stand).
+# Caller composition for test_cluster.py: one `initial` hub and two agents, each a
+# chain of two ansible-role runs (infra.k3s.host, then infra.k3s.k3s). The agents'
+# k3s runs join through the inventory host `hub` and run in parallel after the
+# hub's. The VMs exist before tofu runs (Vagrant, one per stand).
 
 terraform {
   required_version = ">= 1.9.0"
+}
+
+# Early-evaluated in the module source (OpenTofu >= 1.8): ansible-role v1.0.0,
+# passed from K3SB_ANSIBLE_ROLE_SOURCE.
+variable "ansible_role_source" {
+  type = string
+}
+
+# This working tree (an absolute path), the collection every run installs.
+variable "collection_source" {
+  type = string
 }
 
 variable "hub" {
@@ -31,52 +43,78 @@ variable "api_trusted_cidrs" {
 }
 
 locals {
-  common = {
-    bootstrap_user       = "vagrant"
-    ssh_user             = "ops"
-    ssh_private_key_file = var.ssh_private_key_file
-    authorized_keys      = var.authorized_keys
-    k3s_version          = var.k3s_version
+  # The inventory entry of every node; the permanent SSH user is ops.
+  hub = { address = var.hub.host, user = "ops", ssh_private_key_file = var.ssh_private_key_file }
+  agents = {
+    for name, agent in var.agents :
+    name => { address = agent.host, user = "ops", ssh_private_key_file = var.ssh_private_key_file }
   }
 
-  # Every node host of the composition, hub and agents alike; a /128 for
-  # IPv6 addresses, a /32 for IPv4. Listing a node's own address is
-  # harmless and keeps the derivation one expression.
-  node_hosts         = concat([var.hub.host], [for agent in values(var.agents) : agent.host])
-  node_trusted_cidrs = [for host in local.node_hosts : "${host}/${strcontains(host, ":") ? 128 : 32}"]
+  host_vars = {
+    bootstrap_user  = "vagrant"
+    authorized_keys = var.authorized_keys
+    cluster_cidrs   = ["10.42.0.0/16", "10.43.0.0/16"]
+    # Every node host of the composition, hub and agents alike; a /128 for
+    # IPv6 addresses, a /32 for IPv4. Listing a node's own address is
+    # harmless and keeps the derivation one expression.
+    node_trusted_cidrs = [
+      for host in concat([var.hub.host], [for agent in values(var.agents) : agent.host]) :
+      "${host}/${strcontains(host, ":") ? 128 : 32}"
+    ]
+  }
+  k3s_vars = {
+    bootstrap_user = "vagrant"
+    k3s_version    = var.k3s_version
+  }
 }
 
-module "hub" {
-  source = "../../../.."
+module "hub_host" {
+  source = var.ansible_role_source
 
-  node_type            = "initial"
-  host                 = var.hub.host
-  host_generation      = var.hub.host_generation
-  host_key_check       = false
-  bootstrap_user       = local.common.bootstrap_user
-  ssh_user             = local.common.ssh_user
-  ssh_private_key_file = local.common.ssh_private_key_file
-  authorized_keys      = local.common.authorized_keys
-  k3s_version          = local.common.k3s_version
-  api_trusted_cidrs    = var.api_trusted_cidrs
-  cluster_cidrs        = ["10.42.0.0/16", "10.43.0.0/16"]
-  node_trusted_cidrs   = local.node_trusted_cidrs
+  collection     = { source = var.collection_source }
+  playbook       = "infra.k3s.host"
+  hosts          = { hub = local.hub }
+  host_key_check = false
+  generation     = var.hub.host_generation
+  vars           = merge(local.host_vars, { node_type = "initial", api_trusted_cidrs = var.api_trusted_cidrs })
 }
 
-module "agent" {
-  source   = "../../../.."
-  for_each = var.agents
+module "hub_k3s" {
+  source = var.ansible_role_source
 
-  node_type            = "agent"
-  head                 = module.hub.head
-  host                 = each.value.host
-  host_generation      = each.value.host_generation
-  host_key_check       = false
-  bootstrap_user       = local.common.bootstrap_user
-  ssh_user             = local.common.ssh_user
-  ssh_private_key_file = local.common.ssh_private_key_file
-  authorized_keys      = local.common.authorized_keys
-  k3s_version          = local.common.k3s_version
-  cluster_cidrs        = ["10.42.0.0/16", "10.43.0.0/16"]
-  node_trusted_cidrs   = local.node_trusted_cidrs
+  collection     = { source = var.collection_source }
+  playbook       = "infra.k3s.k3s"
+  hosts          = { hub = local.hub }
+  host_key_check = false
+  generation     = var.hub.host_generation
+  vars           = merge(local.k3s_vars, { node_type = "initial" })
+
+  depends_on = [module.hub_host]
+}
+
+module "agent_host" {
+  source   = var.ansible_role_source
+  for_each = local.agents
+
+  collection     = { source = var.collection_source }
+  playbook       = "infra.k3s.host"
+  hosts          = { (each.key) = each.value }
+  host_key_check = false
+  generation     = var.agents[each.key].host_generation
+  vars           = merge(local.host_vars, { node_type = "agent" })
+}
+
+module "agent_k3s" {
+  source   = var.ansible_role_source
+  for_each = local.agents
+
+  collection     = { source = var.collection_source }
+  playbook       = "infra.k3s.k3s"
+  hosts          = { (each.key) = each.value, hub = local.hub }
+  limit          = [each.key]
+  host_key_check = false
+  generation     = var.agents[each.key].host_generation
+  vars           = merge(local.k3s_vars, { node_type = "agent", head = "hub" })
+
+  depends_on = [module.agent_host, module.hub_k3s]
 }

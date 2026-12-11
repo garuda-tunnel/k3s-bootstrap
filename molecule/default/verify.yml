@@ -384,7 +384,7 @@
           - k3sb_run.rc != 0
           - >-
             k3sb_run.stdout is regex(
-              'TASK \\[k3s : Fail with the journal tail when k3s never became active\\]'
+              'TASK \\[infra.k3s.k3s : Fail with the journal tail when k3s never became active\\]'
               ~ '[^\\n]*\\n(?:(?!TASK \\[)[\\s\\S])*?fatal:')
           - not k3sb_marker_after_failure.stat.exists
           - >-

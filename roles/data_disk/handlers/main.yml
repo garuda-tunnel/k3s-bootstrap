@@ -1,0 +1,6 @@
+---
+- name: Reload the systemd manager configuration
+  # Picks up the drop-ins and regenerates the mount unit from fstab; restarts
+  # nothing.
+  ansible.builtin.systemd_service:
+    daemon_reload: true

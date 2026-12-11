@@ -1,0 +1,45 @@
+---
+# Inputs of the role, checked by Ansible on role entry; see README.md for
+# what the role does. Render: ansible-doc -t role -r roles k3s
+argument_specs:
+  main:
+    short_description: Install k3s for one node type and join it through the head at join_address
+    description: See README.md in this role.
+    options:
+      node_type:
+        description: What this node becomes; initial bootstraps the cluster (embedded etcd), server and agent join through head.
+        type: str
+        required: true
+        choices: [initial, server, agent]
+      head:
+        description: Inventory name of another host that already runs the cluster as a server; the
+          join token is read from it over SSH. Required for server and agent, absent for initial.
+        type: str
+      join_address:
+        description: Address the node joins at (https://<join_address>:6443); an IPv6 address is
+          bracketed. Defaults to the head's inventory address.
+        type: str
+      k3s_version:
+        description: Exact k3s pin, for example v1.36.5+k3s1.
+        type: str
+        required: true
+      k3s_config:
+        description: Extra keys for /etc/rancher/k3s/config.yaml. Collection-owned keys win; reserved keys are refused by the Inputs play. Never secrets.
+        type: dict
+        required: true
+      apparmor_container_profile_fix:
+        description: >-
+          Extend the distro runc AppArmor attachment to k3s's embedded runc,
+          preventing forced unconfined stacking and unintended host-profile
+          attachments for containers using a runtime profile (LP 2172422).
+          Workloads without a profile change can inherit runc, including userns
+          permission and unconfined-style exec attachment into host profiles.
+          Requires AppArmor and its boot service enabled and a distro runc
+          profile; missing policy fails on restricted kernels. False restores
+          collection-managed nodes to stock without unloading live profiles.
+        type: bool
+        required: true
+      readiness_timeout:
+        description: Bound for the k3s service start and for the readiness checks, as <n>s, <n>m or <n>h.
+        type: str
+        required: true

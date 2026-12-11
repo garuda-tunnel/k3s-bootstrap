@@ -35,7 +35,7 @@ def test_managed_firewall_packet_verdicts(tmp_path: Path, peers: bool) -> None:
         unavailable(f"disposable nftables namespace unavailable: {check.stderr!r}")
     rules = tmp_path / "firewall.nft"
     variables = {
-        "template_path": str(ROOT / "ansible/roles/firewall/templates/firewall.nft.j2"),
+        "template_path": str(ROOT / "roles/firewall/templates/firewall.nft.j2"),
         "rules_path": str(rules),
         "api_trusted_cidrs": ["203.0.113.0/24", "2001:db8:2::/48"],
         "cluster_cidrs": ["10.42.0.0/16", "fd00:42::/48"],

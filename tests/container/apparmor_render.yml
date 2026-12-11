@@ -1,21 +1,21 @@
 ---
 # Parser-only contract: never load policy into the Docker host's kernel.
-- name: Register the inventory
-  ansible.builtin.import_playbook: ../../ansible/k3s-node.yml
+- name: Validate the inputs and select the connection user
+  ansible.builtin.import_playbook: infra.k3s.host
 
 - name: Verify the distro policy transformation and disable marker contract
-  hosts: k3s_node
+  hosts: all
   gather_facts: false
   tags: always
   vars:
     k3sb_parser_dir: /var/tmp/k3sb-apparmor-parser-test
   tasks:
     - name: Read the production attachment declaration
-      ansible.builtin.include_vars: ../../ansible/roles/k3s/vars/main.yml
+      ansible.builtin.include_vars: ../../roles/k3s/vars/main.yml
 
     - name: Use the bootstrap connection without running access
       ansible.builtin.set_fact:
-        ansible_user: "{{ hostvars['localhost'].inventory_connection_user }}"
+        ansible_user: "{{ inventory_connection_user }}"
 
     - name: Check the real distro policy with the real parser without loading
       block:
@@ -32,7 +32,7 @@
 
         - name: Render the production attachment transformation
           ansible.builtin.template:
-            src: ../../ansible/roles/k3s/templates/apparmor/runc.j2
+            src: ../../roles/k3s/templates/apparmor/runc.j2
             dest: "{{ k3sb_parser_dir }}/k3s-bootstrap-runc"
             mode: '0600'
             validate: /usr/sbin/apparmor_parser -QTK %s

@@ -19,7 +19,7 @@ def test_rejects_missing_kernel_prerequisites(systemd_host: SystemdHost) -> None
     """Verify unavailable bridge sysctls fail the run instead of being skipped.
 
     Validates: host preparation never silently skips a k3s-owned sysctl.
-    Code: ansible/roles/host/tasks/main.yml ("Configure k3s-owned sysctls")
+    Code: roles/host/tasks/main.yml ("Configure k3s-owned sysctls")
 
     Method: temporarily mask the container's bridge sysctls with an empty mount, then
     require failure and restore the real procfs view even if the assertion fails.
@@ -35,7 +35,7 @@ def test_rejects_missing_kernel_prerequisites(systemd_host: SystemdHost) -> None
 
         assert result.returncode != 0, result.stdout + result.stderr
         assert re.search(
-            r"TASK \[host : Configure k3s-owned sysctls\][^\n]*\n"
+            r"TASK \[infra.k3s.host : Configure k3s-owned sysctls\][^\n]*\n"
             r"(?:(?!TASK \[)[\s\S])*?(?:fatal|failed):",
             result.stdout,
         ), (

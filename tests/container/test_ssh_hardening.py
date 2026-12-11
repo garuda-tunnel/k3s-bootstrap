@@ -5,13 +5,13 @@ from __future__ import annotations
 import shlex
 import subprocess
 from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-# Pytest puts the test directory on sys.path; pylint does not know about it.
+# Pytest puts the test directory and tests/ on sys.path; pylint does not know about it.
+from launch import install_modified  # pylint: disable=import-error
 from conftest import (  # pylint: disable=import-error
     SystemdHost,
     playbook_vars,
@@ -33,13 +33,16 @@ def sshd_effective(host: Any) -> dict[str, str]:
     return dict(line.split(maxsplit=1) for line in result.stdout.splitlines())
 
 
-def run_hardening(node: SystemdHost, user: str) -> subprocess.CompletedProcess[str]:
+def run_hardening(
+    node: SystemdHost, user: str, collections: Path | None = None
+) -> subprocess.CompletedProcess[str]:
     """Run preflight, new-account verification, and SSH hardening for ``user``."""
     key = node.key_path.with_suffix(".pub").read_text().strip()
     return run_playbook(
         node,
         playbook_vars(ssh_user=user, authorized_keys=[key]),
         extra_args=SSH_TAGS,
+        collections=collections,
     )
 
 
@@ -56,31 +59,12 @@ def restore_sshd_state(systemd_host: SystemdHost) -> Iterator[None]:
     assert restored.rc == 0, restored.stdout + restored.stderr
 
 
-@contextmanager
-def replaced_template(body: str) -> Iterator[None]:
-    """Temporarily replace the controller-side hardening template for validation testing."""
-    path = (
-        Path(__file__).resolve().parents[2]
-        / "ansible"
-        / "roles"
-        / "ssh_hardening"
-        / "templates"
-        / "sshd_config.conf.j2"
-    )
-    original = path.read_text()
-    try:
-        path.write_text(body)
-        yield
-    finally:
-        path.write_text(original)
-
-
 @pytest.mark.usefixtures("restore_sshd_state")
 def test_key_login_works_and_password_and_root_login_are_denied(systemd_host: SystemdHost) -> None:
     """Verify hardening leaves key login and sudo working and denies password and root login.
 
     Validates: the ssh_hardening drop-in is effective in the live daemon.
-    Code: ansible/roles/ssh_hardening/templates/sshd_config.conf.j2; ansible/k3s-node.yml
+    Code: roles/ssh_hardening/templates/sshd_config.conf.j2; playbooks/host.yml
         (play ``Verify new access``)
 
     Assertion: ``sshd -T`` reports password, keyboard-interactive and root login off; the new
@@ -131,17 +115,17 @@ def test_key_login_works_and_password_and_root_login_are_denied(systemd_host: Sy
 
 
 @pytest.mark.usefixtures("restore_sshd_state")
-def test_invalid_sshd_drop_in_is_rolled_back(systemd_host: SystemdHost) -> None:
+def test_invalid_sshd_drop_in_is_rolled_back(systemd_host: SystemdHost, tmp_path: Path) -> None:
     """Verify a drop-in that ``sshd -t`` rejects is rolled back to the previous one.
 
     Validates: the validate-then-reload rescue of the ssh_hardening role.
-    Code: ansible/roles/ssh_hardening/tasks/main.yml (block/rescue)
+    Code: roles/ssh_hardening/tasks/main.yml (block/rescue)
 
     Assertion: the run fails at the validation task, the old drop-in content is back and
     the live daemon still uses it. A broken sshd config would lock out every login.
 
     Method:
-    1. Arrange: a known previous drop-in; replace the template with an invalid directive.
+    1. Arrange: a known previous drop-in; a collection copy whose template is invalid.
     2. Act: run the hardening tags.
     3. Assert: nonzero exit, failing task name, restored file and effective setting.
     """
@@ -151,8 +135,10 @@ def test_invalid_sshd_drop_in_is_rolled_back(systemd_host: SystemdHost) -> None:
         host.run(f"printf %s {shlex.quote(old_content)} > {SSH_DROP_IN} && systemctl reload ssh").rc
         == 0
     )
-    with replaced_template("InvalidSshDirective yes\n"):
-        result = run_hardening(systemd_host, "sshinvalidsnippet")
+    collections = install_modified(
+        tmp_path, {"roles/ssh_hardening/templates/sshd_config.conf.j2": "InvalidSshDirective yes\n"}
+    )
+    result = run_hardening(systemd_host, "sshinvalidsnippet", collections)
 
     assert result.returncode != 0, result.stdout + result.stderr
     assert "Validate the complete SSH configuration" in result.stdout + result.stderr
@@ -163,11 +149,13 @@ def test_invalid_sshd_drop_in_is_rolled_back(systemd_host: SystemdHost) -> None:
 def test_host_key_check_rejects_unknown_and_accepts_known_host_keys(
     systemd_host: SystemdHost, tmp_path: Path
 ) -> None:
-    """Verify ``host_key_check`` enforces known host keys on node and gate connections.
+    """Verify the inventory's host-key policy holds on node and gate connections.
 
-    Validates: FR-007 (a verified host key is never silently skipped).
-    Code: ansible/k3s-node.yml (``Add the target node``, play ``Access``, play
-        ``Verify new access``)
+    Validates: FR-007 (a verified host key is never silently skipped). ansible-role turns
+        ``host_key_check`` into the inventory's ``ansible_ssh_common_args``; the collection
+        must keep that policy on every connection it opens, including the gate's own args.
+    Code: roles/inventory/tasks/connection.yml (``Probe the permanent SSH user``);
+        playbooks/host.yml (plays ``Access`` and ``Verify new access``)
 
     Assertion: with checking on, reaching the node with an unknown key fails, and the access
     run passes once the key is scanned, on the bootstrap connection and on the fresh

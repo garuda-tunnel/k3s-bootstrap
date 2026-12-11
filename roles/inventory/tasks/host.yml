@@ -1,0 +1,84 @@
+---
+# Entry point `host`: the inputs of infra.k3s.host. Types, required inputs and
+# choices are checked by meta/argument_specs.yml on entry; these asserts are
+# the rules that format cannot express. Nothing here changes a host.
+
+- name: Refuse a blank bootstrap user or authorized key
+  ansible.builtin.assert:
+    that:
+      - bootstrap_user | trim | length > 0
+      - authorized_keys | length > 0
+      # Argument validation permits null list elements; trim would stringify them.
+      - authorized_keys | select('string') | list | length == authorized_keys | length
+      - authorized_keys | map('trim') | select('equalto', '') | list | length == 0
+    fail_msg: bootstrap_user must not be blank, and authorized_keys needs at least one key and no blank entry.
+
+- name: Refuse invalid extra package names
+  ansible.builtin.assert:
+    that: extra_packages | reject('match', '^[a-z0-9][a-z0-9+.-]+$') | list | length == 0
+    fail_msg: >-
+      Every extra_packages entry must be an apt package name matching ^[a-z0-9][a-z0-9+.-]+$:
+      {{ extra_packages | reject('match', '^[a-z0-9][a-z0-9+.-]+$') | list }}.
+
+- name: Find the CIDR inputs that do not parse
+  # No filter of the pinned toolchain parses CIDRs without the unpinned netaddr
+  # dependency (ansible.utils.ipaddr), so Python's ipaddress module does it on
+  # the controller. The lists reach it as one JSON argument, never as code.
+  delegate_to: localhost
+  become: false
+  vars:
+    inventory_cidr_inputs:
+      api_trusted_cidrs: "{{ api_trusted_cidrs }}"
+      node_trusted_cidrs: "{{ node_trusted_cidrs }}"
+      cluster_cidrs: "{{ cluster_cidrs }}"
+    inventory_cidr_check: |
+      import ipaddress
+      import json
+      import re
+      import sys
+
+      invalid = {}
+      for name, cidrs in json.loads(sys.argv[1]).items():
+          for cidr in cidrs:
+              try:
+                  # ip_network also parses netmask and hostmask forms
+                  # (192.0.2.0/255.255.255.0) and IPv6 scopes (fe80::1%eth0/64),
+                  # which the firewall template cannot use and v0.4.0 refused:
+                  # only decimal digits after the slash, no scope. Host bits
+                  # are allowed.
+                  if not isinstance(cidr, str) or not re.fullmatch(r"[^%/]+/[0-9]+", cidr):
+                      raise ValueError(cidr)
+                  ipaddress.ip_network(cidr, strict=False)
+              except ValueError:
+                  invalid.setdefault(name, []).append(cidr)
+      print(json.dumps(invalid))
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - -c
+      - "{{ inventory_cidr_check }}"
+      - "{{ inventory_cidr_inputs | to_json }}"
+  register: inventory_invalid_cidrs
+  changed_when: false
+  check_mode: false
+
+- name: Refuse invalid CIDRs
+  ansible.builtin.assert:
+    that: inventory_invalid_cidrs.stdout | from_json | length == 0
+    fail_msg: >-
+      Every CIDR input entry must be a valid CIDR such as 192.0.2.0/24 or 2001:db8::/32;
+      invalid: {{ inventory_invalid_cidrs.stdout }}.
+
+- name: Require the networks the managed firewall trusts
+  ansible.builtin.assert:
+    that:
+      - firewall_mode != 'managed' or cluster_cidrs | length > 0
+      - firewall_mode != 'managed' or node_type == 'initial' or node_trusted_cidrs | length > 0
+    fail_msg: >-
+      firewall_mode=managed needs cluster_cidrs (the cluster's pod and service CIDRs) on
+      every node, and node_trusted_cidrs (the peer node source CIDRs) on server and agent
+      nodes, which always have peers. The initial server needs node_trusted_cidrs too once
+      other nodes join.
+
+- name: Check the toolchain and select the connection user
+  ansible.builtin.import_tasks: connection.yml

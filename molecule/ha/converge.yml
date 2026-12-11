@@ -1,0 +1,65 @@
+---
+# Converge the nodes in the order a caller composes them: the initial server
+# first, then the other servers and the agent through it as their head, joining
+# at the VIP. Each node is the chain host -> data_disk -> kube_vip (servers) ->
+# k3s (see ../shared/tasks/apply.yml).
+- name: Read the default interface of the servers
+  hosts: k3sb-molecule-ha-s1:k3sb-molecule-ha-s2:k3sb-molecule-ha-s3
+  gather_facts: false
+  tasks:
+    - name: Gather the network facts
+      ansible.builtin.setup:
+        gather_subset: [network]
+
+- name: Apply the module playbooks to every node in order
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../shared/vars/module_vars.yml]
+  tasks:
+    - name: Apply the module playbooks
+      ansible.builtin.include_tasks: ../shared/tasks/apply.yml
+      vars:
+        k3sb_data_disk: {playbook: infra.k3s.data_disk, vars: {data_disk_device: /dev/vdb}}
+        k3sb_kube_vip:
+          playbook: infra.k3s.kube_vip
+          vars:
+            kube_vip_address: "{{ k3sb_ha_vip }}"
+            kube_vip_interface: "{{ hostvars[k3sb_instance].ansible_facts.default_ipv4.interface }}"
+        k3sb_apply_addons: >-
+          {{ [k3sb_data_disk] + ([k3sb_kube_vip] if hostvars[k3sb_instance].k3s_node.node_type != 'agent' else []) }}
+      loop: [k3sb-molecule-ha-s1, k3sb-molecule-ha-s2, k3sb-molecule-ha-s3, k3sb-molecule-ha-a1]
+      loop_control:
+        loop_var: k3sb_instance
+
+- name: Stamp this converge run on the controller
+  # The canary is written once (force: false) with this run's time, and the
+  # first run's stamp is kept on the controller. A data disk reformatted by a
+  # later converge loses the canary, which is rewritten with a later time:
+  # verify.yml sees the mismatch (the rewrite also fails the idempotence step).
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Stamp this converge run
+      ansible.builtin.set_fact:
+        k3sb_canary: "{{ now(utc=true).isoformat() }}"
+
+    - name: Keep the first stamp on the controller
+      ansible.builtin.copy:
+        content: "{{ k3sb_canary }}"
+        dest: "{{ lookup('ansible.builtin.env', 'MOLECULE_EPHEMERAL_DIRECTORY') }}/canary"
+        force: false
+        mode: '0600'
+
+- name: Leave the canary on every data disk before the idempotence converge
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Write the canary into the data disk
+      ansible.builtin.copy:
+        content: "{{ hostvars.localhost.k3sb_canary }}"
+        dest: /var/lib/rancher/k3s/molecule-canary
+        force: false
+        mode: '0600'
+      become: true

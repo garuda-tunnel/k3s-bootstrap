@@ -1,0 +1,97 @@
+---
+# infra.k3s.host: prepares the hosts of the run (the inventory, narrowed by
+# --limit) for k3s from the controller over SSH. Launched by ansible-role;
+# see README.md in this directory.
+- name: Inputs
+  hosts: all
+  gather_facts: false
+  # Validation runs on every tag selection: no later play reads an unchecked input.
+  tags: always
+  tasks:
+    - name: Validate the inputs and select the connection user
+      ansible.builtin.include_role:
+        name: inventory
+        tasks_from: host
+
+- name: Preflight
+  hosts: all
+  remote_user: "{{ bootstrap_user }}"
+  become: true
+  tags: preflight
+  tasks:
+    - name: Refuse an unsupported or unsafe host before anything changes
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: host
+
+- name: Access
+  hosts: all
+  remote_user: "{{ bootstrap_user }}"
+  become: true
+  tags: access
+  roles:
+    - access
+
+- name: Verify new access
+  hosts: all
+  gather_facts: false
+  become: true
+  tags: [access, ssh_hardening]
+  vars:
+    # The host's own host-key policy from the inventory, plus key-only auth.
+    ansible_ssh_common_args: >-
+      {{ hostvars[inventory_hostname].ansible_ssh_common_args | default('') }}
+      -o PreferredAuthentications=publickey
+      -o PasswordAuthentication=no
+  tasks:
+    - name: Connect as the permanent SSH user
+      # A fact: the Inputs play set ansible_user as a fact, which outranks play vars.
+      ansible.builtin.set_fact:
+        ansible_user: "{{ inventory_ssh_user }}"
+
+    - name: Reset the bootstrap SSH connection
+      ansible.builtin.meta: reset_connection
+
+    - name: Wait for a fresh SSH connection as the new user
+      ansible.builtin.wait_for_connection:
+        timeout: "{{ inventory_connection_seconds | int }}"
+
+    - name: Verify the new user has passwordless sudo
+      ansible.builtin.command:
+        argv: [id, -u]
+      register: k3s_new_access_uid
+      changed_when: false
+
+    - name: Assert the new user became root
+      ansible.builtin.assert:
+        that: k3s_new_access_uid.stdout | trim == '0'
+        fail_msg: The new SSH user cannot obtain passwordless sudo.
+
+- name: Host
+  hosts: all
+  # No role of this play reads facts; gathering them would connect as the SSH
+  # user even when tags select no task of the play.
+  gather_facts: false
+  become: true
+  pre_tasks:
+    - name: Connect to the node as the permanent SSH user from here on
+      # A node fact, not a play variable: play variables also apply to tasks
+      # delegated to another host. This play has no play tags, so only
+      # --skip-tags always can skip it; a run without access provisioned then
+      # fails to connect, as it should.
+      ansible.builtin.set_fact:
+        ansible_user: "{{ inventory_ssh_user }}"
+      tags: always
+  roles:
+    # ssh_hardening comes first: it flushes handlers to reload sshd, which would
+    # run a reboot queued by an earlier role in the middle of its own block.
+    - role: ssh_hardening
+      tags: ssh_hardening
+    - role: host
+      tags: host
+    - role: firewall
+      tags: firewall
+  post_tasks:
+    - name: Run the reboot a first install requested, before k3s is installed
+      ansible.builtin.meta: flush_handlers
+      tags: [host, ssh_hardening]

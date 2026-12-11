@@ -99,7 +99,7 @@
       ansible.builtin.include_tasks: ../shared/tasks/reject.yml
       vars:
         k3sb_variant_vars: {firewall_mode: 'off'}
-        k3sb_reject_task: 'preflight : Refuse off mode with a module firewall'
+        k3sb_reject_task: 'infra.k3s.preflight : Refuse off mode with a module firewall'
 
     - name: Leave only the unit and ruleset files of the module firewall
       # Stopping the unit runs its ExecStop, which deletes the table.
@@ -153,7 +153,7 @@
         that:
           - item.0.rc != 0
           - >-
-            item.0.stdout is regex('TASK \[preflight : ' ~ item.1 ~ '\][^\n]*\n(?:(?!TASK \[)[\s\S])*?fatal:')
+            item.0.stdout is regex('TASK \[infra.k3s.preflight : ' ~ item.1 ~ '\][^\n]*\n(?:(?!TASK \[)[\s\S])*?fatal:')
       loop:
         - ["{{ k3sb_off_leftover }}", Refuse off mode with a module firewall]
         - ["{{ k3sb_run }}", Require nft to inspect an existing module firewall]
@@ -186,17 +186,29 @@
       ansible.builtin.assert:
         that: k3sb_foreign_after.stdout == k3sb_foreign_before.stdout
 
-    - name: Refuse an invalid ruleset before it replaces the live table
+    - name: Refuse an invalid API CIDR in Inputs without changing the live firewall
       ansible.builtin.include_tasks: ../shared/tasks/reject.yml
       vars:
         k3sb_variant_vars: {api_trusted_cidrs: [192.0.2.0/33]}
-        k3sb_reject_task: 'firewall : Install the isolated nftables ruleset'
+        k3sb_reject_task: 'infra.k3s.inventory : Refuse invalid CIDRs'
 
-    - name: Refuse an invalid peer ruleset before it replaces the live table
+    - name: Assert the invalid API CIDR changed nothing and never reached firewall tasks
+      ansible.builtin.assert:
+        that:
+          - k3sb_run.stdout is regex('(?m)^\S+\s+:\s+ok=\d+\s+changed=0\s+unreachable=0\s+failed=1\s+')
+          - "'TASK [infra.k3s.firewall :' not in k3sb_run.stdout"
+
+    - name: Refuse an invalid peer CIDR in Inputs without changing the live firewall
       ansible.builtin.include_tasks: ../shared/tasks/reject.yml
       vars:
         k3sb_variant_vars: {node_trusted_cidrs: [192.0.2.0/33]}
-        k3sb_reject_task: 'firewall : Install the isolated nftables ruleset'
+        k3sb_reject_task: 'infra.k3s.inventory : Refuse invalid CIDRs'
+
+    - name: Assert the invalid peer CIDR changed nothing and never reached firewall tasks
+      ansible.builtin.assert:
+        that:
+          - k3sb_run.stdout is regex('(?m)^\S+\s+:\s+ok=\d+\s+changed=0\s+unreachable=0\s+failed=1\s+')
+          - "'TASK [infra.k3s.firewall :' not in k3sb_run.stdout"
 
     - name: Refuse the managed firewall while ufw is enabled
       block:
@@ -222,7 +234,7 @@
           ansible.builtin.include_tasks: ../shared/tasks/reject.yml
           vars:
             k3sb_variant_vars: {}
-            k3sb_reject_task: 'preflight : Reject enabled ufw or loaded ufw rules'
+            k3sb_reject_task: 'infra.k3s.preflight : Reject enabled ufw or loaded ufw rules'
 
         - name: Disable ufw in its config only and stop its unit, leaving its chains loaded
           become: true
@@ -238,7 +250,7 @@
           ansible.builtin.include_tasks: ../shared/tasks/reject.yml
           vars:
             k3sb_variant_vars: {}
-            k3sb_reject_task: 'preflight : Reject enabled ufw or loaded ufw rules'
+            k3sb_reject_task: 'infra.k3s.preflight : Reject enabled ufw or loaded ufw rules'
       always:
         - name: Disable ufw and unload its chains
           become: true

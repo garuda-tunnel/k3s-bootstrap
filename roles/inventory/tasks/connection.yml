@@ -1,0 +1,73 @@
+---
+# Shared by both entry points: the controller toolchain and the node's
+# connection. Runs after the entry's input asserts and changes no host.
+
+- name: Resolve a module of each collection the roles use
+  # ansible-role installs this collection with --no-deps: the modules must come
+  # with the pinned ansible package. Verbosity off: at -v and above ansible-doc
+  # prints more than the JSON.
+  delegate_to: localhost
+  run_once: true
+  become: false
+  environment:
+    ANSIBLE_VERBOSITY: "0"
+  ansible.builtin.command:
+    argv: >-
+      {{ [ansible_playbook_python | dirname ~ '/ansible-doc', '-t', 'module', '-j']
+      + inventory_required_modules }}
+  register: inventory_module_docs
+  changed_when: false
+  check_mode: false
+
+- name: Assert the required collections resolve
+  ansible.builtin.assert:
+    that: inventory_required_modules | difference((inventory_module_docs.stdout | from_json).keys() | list) | length == 0
+    fail_msg: >-
+      A required collection is not resolvable: {{ inventory_required_modules
+      | difference((inventory_module_docs.stdout | from_json).keys() | list) }} not found.
+      Run with the ansible package ansible-role pins.
+
+- name: Assert the connection timeout format
+  ansible.builtin.assert:
+    that: connection_timeout is match('^[1-9][0-9]*[smh]$')
+    fail_msg: connection_timeout must match ^[1-9][0-9]*[smh]$, for example 30s, 5m or 1h.
+
+- name: Read the permanent SSH user from the inventory
+  # Before the connection user below replaces ansible_user with a fact.
+  ansible.builtin.set_fact:
+    inventory_ssh_user: "{{ ansible_user }}"
+    inventory_connection_seconds: "{{ connection_timeout[:-1] | int * inventory_duration_units[connection_timeout[-1]] }}"
+
+- name: Refuse root as the SSH user
+  ansible.builtin.assert:
+    that: inventory_ssh_user != 'root'
+    fail_msg: >-
+      The inventory user of {{ inventory_hostname }} must not be root: the
+      playbooks provision it as a non-root admin user that reaches root through sudo.
+
+- name: Probe the permanent SSH user
+  # Ansible's own SSH connection with the inventory's key, port and host-key
+  # settings (and any inherited ANSIBLE_SSH_ARGS), one attempt bounded by
+  # connection_timeout. Unreachable is an answer here, not a failure.
+  vars:
+    ansible_user: "{{ inventory_ssh_user }}"
+    ansible_ssh_timeout: "{{ inventory_connection_seconds | int }}"
+  become: false
+  ansible.builtin.raw: "true"
+  register: inventory_ssh_user_probe
+  changed_when: false
+  failed_when: false
+  ignore_unreachable: true
+  check_mode: false
+
+- name: Connect as the permanent SSH user when it works, else as the bootstrap user
+  # A fact outranks the inventory and play variables of every later play, so
+  # a re-run of a hardened node (root login off) still connects.
+  ansible.builtin.set_fact:
+    inventory_connection_user: >-
+      {{ inventory_ssh_user if inventory_ssh_user_probe is not unreachable
+      and inventory_ssh_user_probe.rc | default(1) == 0 else bootstrap_user }}
+
+- name: Use the selected connection user
+  ansible.builtin.set_fact:
+    ansible_user: "{{ inventory_connection_user }}"

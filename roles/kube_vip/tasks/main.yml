@@ -1,0 +1,37 @@
+---
+# Input asserts on the controller, then the manifest. k3s applies the
+# directory on start and watches it later; this role never starts or restarts
+# k3s. See README.md.
+
+- name: Assert the VIP and interface
+  # The argument spec checks types; these are the forms it cannot express.
+  ansible.builtin.assert:
+    that:
+      - kube_vip_address is match('^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$')
+      - kube_vip_interface is match('^[a-zA-Z0-9_.-]{1,15}$')
+    fail_msg: >-
+      kube_vip_address ({{ kube_vip_address }}) must be a dotted-quad IPv4 address, and
+      kube_vip_interface ({{ kube_vip_interface }}) must match ^[a-zA-Z0-9_.-]{1,15}$.
+
+- name: Create the k3s server manifest directories
+  # server/ and manifests/ get the mode k3s itself creates them with (0700).
+  # The data directory keeps its mode (the data_disk mount, or one k3s made);
+  # when absent it is created with the default umask, as k3s would.
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode | default(omit) }}"
+  loop:
+    - {path: /var/lib/rancher/k3s}
+    - {path: /var/lib/rancher/k3s/server, mode: "0700"}
+    - {path: /var/lib/rancher/k3s/server/manifests, mode: "0700"}
+
+- name: Install the kube-vip manifest
+  ansible.builtin.template:
+    src: kube-vip.yaml.j2
+    dest: /var/lib/rancher/k3s/server/manifests/kube-vip.yaml
+    owner: root
+    group: root
+    mode: "0600"
