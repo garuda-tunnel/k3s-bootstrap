@@ -82,6 +82,52 @@
       ansible.builtin.set_fact:
         ansible_user: "{{ inventory_ssh_user }}"
       tags: always
+
+    # SSH being reachable does not mean boot-time package work is over: a cloud
+    # image's first boot runs `apt-get dist-upgrade` under cloud-init, holding the
+    # dpkg lock for minutes. Once per host here, before any role reaches apt (host
+    # and firewall; tagged for both so `--tags firewall` is covered too). Later
+    # lock holders (apt-daily, unattended-upgrades) are covered by lock_timeout
+    # on every apt task.
+    - name: Look for cloud-init
+      # Hosts without it (BYO images, containers) have nothing to wait for.
+      ansible.builtin.stat:
+        path: /usr/bin/cloud-init
+        get_checksum: false
+      register: host_cloud_init
+      check_mode: false
+      tags: [host, firewall]
+
+    - name: Wait for cloud-init to finish its boot-time work
+      when: host_cloud_init.stat.exists
+      tags: [host, firewall]
+      vars:
+        host_cloud_init_seconds: 900
+      block:
+        - name: Run cloud-init status --wait
+          # Bounded by timeout(1) on the node, so a stuck boot ends the wait
+          # there instead of leaving it behind.
+          ansible.builtin.command:
+            argv: [timeout, "{{ host_cloud_init_seconds }}", cloud-init, status, --wait]
+          register: host_cloud_init_wait
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
+        - name: Require a finished cloud-init
+          # cloud-init status exits 0 when done and 2 when done with recoverable
+          # errors (degraded, the boot finished); 1 is an error; 124 is the bound.
+          # The status line proves cloud-init ran: a missing timeout(1) is also
+          # rc 2 (ENOENT) from the command module.
+          ansible.builtin.assert:
+            that:
+              - host_cloud_init_wait.rc in [0, 2]
+              - "'status:' in (host_cloud_init_wait.stdout | default(''))"
+            fail_msg: >-
+              cloud-init did not finish cleanly within {{ host_cloud_init_seconds }} s
+              (exit {{ host_cloud_init_wait.rc }}; 1 means it reports an error, 124 that
+              the wait timed out);
+              inspect `cloud-init status --long` on the node before retrying.
   roles:
     # ssh_hardening comes first: it flushes handlers to reload sshd, which would
     # run a reboot queued by an earlier role in the middle of its own block.

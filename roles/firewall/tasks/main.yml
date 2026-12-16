@@ -16,6 +16,7 @@
         name: nftables
         state: present
         update_cache: true
+        lock_timeout: "{{ apt_lock_timeout_seconds }}"
 
     - name: Create the firewall configuration directory
       ansible.builtin.file:

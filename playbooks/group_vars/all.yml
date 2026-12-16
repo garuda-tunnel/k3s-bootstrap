@@ -17,6 +17,11 @@ readiness: ready
 k3s_config: {}
 apparmor_container_profile_fix: true
 
+# Waits for the dpkg lock, which cloud-init's first-boot upgrade and apt-daily
+# hold for minutes; apt's own default of 60 s is too short. Read by every
+# ansible.builtin.apt task (host, firewall and k3s roles).
+apt_lock_timeout_seconds: 600
+
 # Verified against k3s pkg/agent/syssetup/setup.go at the pinned tag. Read by
 # the `preflight` (conflict checks) and `host` (applies them) roles, which run
 # in different plays, so it lives here and not in either role's defaults.
