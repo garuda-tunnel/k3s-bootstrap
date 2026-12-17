@@ -587,7 +587,7 @@ def test_refuses_cluster_peers_outside_node_trusted_cidrs(systemd_host: SystemdH
     Validates: converge-time peer coverage (R3). The plan exempts ``initial`` from a
         non-empty ``node_trusted_cidrs`` because a standalone node has no peers, so a
         v0.3 cluster whose head lists joiners only in ``api_trusted_cidrs`` would pass
-        the plan and silently drop them on 10250 (and 8472) after the upgrade.
+        the plan and silently drop them on 10250 (and 8472/6081) after the upgrade.
     Code: roles/preflight/tasks/host.yml ("Check the cluster peers of an
         installed server against node_trusted_cidrs")
 

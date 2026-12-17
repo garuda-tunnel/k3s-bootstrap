@@ -69,16 +69,16 @@ def test_managed_firewall_packet_verdicts(tmp_path: Path, peers: bool) -> None:
     }
     for address in ("192.0.2.10", "2001:db8:1::1"):
         # Node trust implies API/etcd trust, so a peer is accepted on all
-        # five gated ports when peers are listed, and dropped on all of
+        # six gated ports when peers are listed, and dropped on all of
         # them when they are not.
-        assert verdicts[address] == [int(peers)] * 5 + [1]
+        assert verdicts[address] == [int(peers)] * 6 + [1]
     for address in ("203.0.113.10", "2001:db8:2::1"):
-        assert verdicts[address] == [1, 1, 1, 0, 0, 1]
+        assert verdicts[address] == [1, 1, 1, 0, 0, 0, 1]
     for address in ("10.42.1.1", "fd00:42::1"):
-        assert verdicts[address] == [1, 1, 1, 1, 0, 1]
+        assert verdicts[address] == [1, 1, 1, 1, 0, 0, 1]
     for address in ("198.18.0.1", "2001:db8:3::1"):
-        assert verdicts[address] == [0, 0, 0, 0, 0, 1]
+        assert verdicts[address] == [0, 0, 0, 0, 0, 0, 1]
 
     for address in ("127.0.0.1", "::1"):
-        for port in (2379, 2380, 6443, 10250, 8472):
+        for port in (2379, 2380, 6443, 10250, 8472, 6081):
             assert verdicts[f"loop-{address}-{port}"] == [1]

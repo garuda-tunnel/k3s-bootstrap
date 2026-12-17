@@ -2,11 +2,16 @@
     API, so peers are listed once, in node_trusted_cidrs. -#}
 {% set api_trusted = api_trusted_cidrs + cluster_cidrs + node_trusted_cidrs %}
 {% set kubelet_trusted = cluster_cidrs + node_trusted_cidrs %}
-{#- One trust tier per gated port group: name, allowed CIDRs, ports, protocol. -#}
+{#- One trust tier per gated port group: name, allowed CIDRs, ports, protocol.
+    The overlay underlays are gated because encapsulation is unauthenticated:
+    a packet from anywhere could inject frames into the pod network. The drop
+    applies to UDP 6081 (Kube-OVN Geneve) even where Kube-OVN's own iptables
+    rule accepts it: both are base chains at the input hook, and a drop in
+    this table ends evaluation of the packet regardless of the other verdict. -#}
 {% set tiers = [
      ('api_trusted', api_trusted, '{ 2379, 2380, 6443 }', 'tcp'),
      ('kubelet', kubelet_trusted, '10250', 'tcp'),
-     ('node', node_trusted_cidrs, '8472', 'udp'),
+     ('node', node_trusted_cidrs, '{ 8472, 6081 }', 'udp'),
    ] %}
 destroy table inet k3s_bootstrap
 table inet k3s_bootstrap {

@@ -2,9 +2,10 @@
 # Managed mode gates, on every node type, the ports a k3s node serves:
 # the API and embedded etcd (TCP 6443, 2379-2380; etcd binds the node
 # address as well as loopback, and it is the node-address bind that puts
-# those ports in reach of peers), kubelet (TCP 10250) and the Flannel
-# VXLAN underlay (UDP 8472). Agents are included: they serve kubelet and
-# flannel, and with the embedded registry mirror also TCP 6443 and 5001.
+# those ports in reach of peers), kubelet (TCP 10250) and the overlay
+# underlays (UDP 8472 Flannel VXLAN, UDP 6081 Kube-OVN Geneve). Agents are
+# included: they serve kubelet and the overlay, and with the embedded
+# registry mirror also TCP 6443 and 5001.
 # Off mode touches nothing, and preflight refuses off mode over an
 # existing module firewall (see README.md).
 - name: Manage the isolated firewall

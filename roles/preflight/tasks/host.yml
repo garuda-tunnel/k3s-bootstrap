@@ -248,15 +248,15 @@
 
 - name: Check the cluster peers of an installed server against node_trusted_cidrs
   # The managed table gates kubelet 10250 (cluster_cidrs + node_trusted_cidrs)
-  # and VXLAN 8472 (node_trusted_cidrs only). Input validation cannot
-  # catch a list that misses the peers of an `initial` node (it is exempt
-  # because a standalone node has no peers), and a list derived from the SSH
-  # host instead of the address peers send from (their node-ip) breaks the
-  # same way on any server: converging would silently drop those peers and,
-  # with CoreDNS on this node, break DNS cluster-wide. So an installed server
-  # is checked at converge time, against the peers its own API reports. Not
-  # agents (no admin kubeconfig), not a fresh install (class `none`, no
-  # peers yet) and not off mode (no table).
+  # and the overlay underlays 8472 and 6081 (node_trusted_cidrs only). Input
+  # validation cannot catch a list that misses the peers of an `initial` node
+  # (it is exempt because a standalone node has no peers), and a list derived
+  # from the SSH host instead of the address peers send from (their node-ip)
+  # breaks the same way on any server: converging would silently drop those
+  # peers and, with CoreDNS on this node, break DNS cluster-wide. So an
+  # installed server is checked at converge time, against the peers its own
+  # API reports. Not agents (no admin kubeconfig), not a fresh install (class
+  # `none`, no peers yet) and not off mode (no table).
   when:
     - firewall_mode == 'managed'
     - node_type != 'agent'

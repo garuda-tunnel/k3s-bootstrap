@@ -125,7 +125,15 @@ def sandbox(rules: str) -> None:
                 "198.51.100.1" if ip.version == 4 else "2001:db8:ffff::1"
             )
             results: list[int] = []
-            for proto, port in ((6, 2379), (6, 2380), (6, 6443), (6, 10250), (17, 8472), (6, 80)):
+            for proto, port in (
+                (6, 2379),
+                (6, 2380),
+                (6, 6443),
+                (6, 10250),
+                (17, 8472),
+                (17, 6081),
+                (6, 80),
+            ):
                 transport = (
                     struct.pack("!HHHH", 12345, port, 8, 0)
                     if proto == 17
@@ -168,13 +176,13 @@ def sandbox(rules: str) -> None:
 def loopback_probes() -> None:
     """Check exact local TCP and UDP probes on both IP families."""
     for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
-        for port in (2379, 2380, 6443, 10250, 8472):
-            kind = socket.SOCK_DGRAM if port == 8472 else socket.SOCK_STREAM
+        for port in (2379, 2380, 6443, 10250, 8472, 6081):
+            datagram = port in (8472, 6081)
+            kind = socket.SOCK_DGRAM if datagram else socket.SOCK_STREAM
+            protocol = "udp" if datagram else "tcp"
             with socket.socket(family, kind) as sock:
                 sock.bind((address, 0))
-                watch(
-                    address, address, "udp" if port == 8472 else "tcp", sock.getsockname()[1], port
-                )
+                watch(address, address, protocol, sock.getsockname()[1], port)
                 if kind == socket.SOCK_DGRAM:
                     sock.sendto(b"probe", (address, port))
                 else:
